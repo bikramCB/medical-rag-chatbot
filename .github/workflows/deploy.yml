@@ -26,4 +26,17 @@ jobs:
             -v rag-bundles:/app/bundles \
             -v rag-state:/app/state_store \
             rag-app:latest
-          docker exec rag-app python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=20).read()"
+          # Flask imports torch and Docling before it binds port 5000.
+          ready=0
+          for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60; do
+            if docker exec rag-app python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=5).read()"; then
+              ready=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs --tail 200 rag-app || true
+            echo "API did not answer on port 5000 within 5 minutes."
+            exit 1
+          fi
