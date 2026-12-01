@@ -65,6 +65,43 @@ def _should_retry_embedding(exc: Exception) -> bool:
     return True
 
 
+def _estimate_embed_tokens(text: str) -> int:
+    words = re.findall(r"\S+", text or "")
+    if not words:
+        return 0
+    return max(1, int(len(words) * 1.3 + 0.999))
+
+
+def pack_embedding_inputs(
+    texts: List[str],
+    token_budget: int = 6000,
+    instance_cap: int = 2000,
+    max_count: int = 20,
+) -> List[List[str]]:
+    """Group texts so one Vertex request stays under the 20,000-token request limit.
+
+    text-embedding-004 counts every instance in the request together. A fixed batch of
+    100 chunks is about 40,000 tokens and the API returns 400.
+    """
+    batches: List[List[str]] = []
+    current: List[str] = []
+    used = 0
+    for raw in texts:
+        text = raw or ""
+        if _estimate_embed_tokens(text) > instance_cap:
+            text = text[: instance_cap * 4]
+        cost = max(1, _estimate_embed_tokens(text))
+        if current and (used + cost > token_budget or len(current) >= max_count):
+            batches.append(current)
+            current = []
+            used = 0
+        current.append(text)
+        used += cost
+    if current:
+        batches.append(current)
+    return batches
+
+
 def embedding_model_name() -> str:
     """Vertex publisher model id. text-embedding-004 matches the vectors already in use."""
     return os.getenv("VERTEX_EMBEDDING_MODEL") or os.getenv("EMBEDDING_MODEL_NAME") or "text-embedding-004"
@@ -377,43 +414,51 @@ class WeaviateStoreMixin:
         return vectors
 
     def _get_embeddings_from_api(self, texts: List[str], task_type: str = "RETRIEVAL_DOCUMENT") -> List[List[float]]:
-        """Gets embeddings in batches of up to 100 from Vertex text-embedding-004."""
+        """Embed texts in requests that stay under the Vertex token cap."""
         if not texts:
             return []
 
         embeddings: List[List[float]] = []
         model = embedding_model_name()
-        batch_size = self._EMBED_BATCH_SIZE
-        print(f"Getting {len(texts)} Vertex embeddings using model: {model} (batch size {batch_size})")
+        batches = pack_embedding_inputs(texts, max_count=min(self._EMBED_BATCH_SIZE, 20))
+        print(f"Getting {len(texts)} Vertex embeddings using model: {model} in {len(batches)} requests")
 
-        for start in range(0, len(texts), batch_size):
-            batch = texts[start:start + batch_size]
-            batch_embeddings = None
-            retries = 5
-            for attempt in range(retries):
-                try:
-                    batch_embeddings = self._vertex_embed(batch, task_type)
-                    break
-                except Exception as e:
-                    if not _should_retry_embedding(e) or attempt == retries - 1:
-                        if isinstance(e, EmbeddingGenerationError) and not _should_retry_embedding(e):
-                            raise
-                        print(f"Error calling Vertex embeddings for batch starting at index {start}: {e}")
-                        break
-                    wait = min(60.0, (2 ** attempt) + random.uniform(0, 1))
-                    print(f"Retrying in {wait:.1f} seconds... (Attempt {attempt + 2}/{retries})")
-                    time.sleep(wait)
-
-            if batch_embeddings is None:
-                failed = len(texts) - len(embeddings)
-                raise EmbeddingGenerationError(
-                    f"Failed to get embeddings for {failed} out of {len(texts)} texts after multiple retries."
-                )
-
+        for batch in batches:
+            batch_embeddings = self._embed_batch(batch, task_type)
             embeddings.extend(batch_embeddings)
             print(f"  Processed {len(embeddings)}/{len(texts)} texts...")
 
         return embeddings
+
+    def _embed_batch(self, texts: List[str], task_type: str) -> List[List[float]]:
+        """Embed one packed request. Split it if Vertex still reports a token overflow."""
+        retries = 5
+        for attempt in range(retries):
+            try:
+                return self._vertex_embed(texts, task_type)
+            except EmbeddingGenerationError as exc:
+                message = str(exc).lower()
+                overflow = "token count" in message or "too many tokens" in message
+                if overflow and len(texts) > 1:
+                    mid = max(1, len(texts) // 2)
+                    print(f"Embedding request was too large ({len(texts)} texts). Splitting.")
+                    return self._embed_batch(texts[:mid], task_type) + self._embed_batch(texts[mid:], task_type)
+                if overflow and texts:
+                    shorter = texts[0][: max(1, len(texts[0]) // 2)]
+                    print("One embedding input was too long. Sending a shorter prefix.")
+                    return self._vertex_embed([shorter], task_type)
+                if not _should_retry_embedding(exc) or attempt == retries - 1:
+                    raise
+                wait = min(60.0, (2 ** attempt) + random.uniform(0, 1))
+                print(f"Retrying embeddings in {wait:.1f} seconds... (Attempt {attempt + 2}/{retries})")
+                time.sleep(wait)
+            except Exception as exc:
+                if attempt == retries - 1:
+                    raise EmbeddingGenerationError(str(exc)) from exc
+                wait = min(60.0, (2 ** attempt) + random.uniform(0, 1))
+                print(f"Retrying embeddings in {wait:.1f} seconds... (Attempt {attempt + 2}/{retries})")
+                time.sleep(wait)
+        raise EmbeddingGenerationError("Failed to get embeddings after multiple retries.")
 
     def _index_chunks_in_weaviate(self):
         """Indexes chunks using Native Weaviate Batch with User-Provided Embeddings."""

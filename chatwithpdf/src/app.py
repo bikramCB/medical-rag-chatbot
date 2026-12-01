@@ -332,6 +332,17 @@ def build_study_bundle():
     if not main_pdf:
         return jsonify({"error": "main_pdf is required"}), 400
 
+    try:
+        return _build_study_bundle(main_pdf, supplement_pdfs, protocol_pdfs, force)
+    except EmbeddingGenerationError as exc:
+        logger.exception("Bundle embedding failed")
+        return jsonify({"error": str(exc)}), 503
+    except Exception as exc:
+        logger.exception("Bundle failed")
+        return jsonify({"error": str(exc)}), 500
+
+
+def _build_study_bundle(main_pdf: str, supplement_pdfs: list, protocol_pdfs: list, force: bool):
     members = [{"doc_role": "main", "pdf_url": main_pdf}]
     members.extend({"doc_role": "supplement", "pdf_url": p} for p in supplement_pdfs)
     members.extend({"doc_role": "protocol", "pdf_url": p} for p in protocol_pdfs)
