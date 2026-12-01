@@ -1,6 +1,14 @@
-"""Lightweight Biomedical Named Entity Recognition & Normalization (NERN)."""
+"""Lightweight Biomedical Named Entity Recognition & Normalization (NERN).
+
+The local registry covers the oncology concepts this pipeline sees most often.
+Query expansion also asks RxNorm and MeSH for names the registry does not contain.
+Chunk indexing stays on the local registry so a paper load does not call those APIs.
+"""
+import os
 import re
 from typing import Dict, List, Set
+
+import requests
 
 # Canonical biomedical concept registry:
 # concept_id -> {"type": ..., "canonical": ..., "aliases": [...]}
@@ -137,13 +145,142 @@ def normalize_biomedical_text(text: str, max_extra_terms: int = 8) -> dict:
     }
 
 
+_EXTERNAL_CACHE: Dict[str, List[str]] = {}
+_QUERY_STOP = {
+    "what", "which", "where", "when", "does", "with", "from", "this", "that", "paper",
+    "study", "trial", "patient", "patients", "group", "table", "figure", "result",
+    "results", "method", "methods", "versus", "compared", "between", "after", "before",
+    "overall", "survival", "response", "treatment", "therapy", "analysis", "primary",
+}
+
+
+def _external_lookup_enabled() -> bool:
+    raw = (os.getenv("NERN_EXTERNAL", "true") or "").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _candidate_terms(text: str, skip: Set[str]) -> List[str]:
+    """Terms worth an ontology lookup: codes, hyphenated names, or uncommon tokens."""
+    found: List[str] = []
+    seen: Set[str] = set()
+    for match in re.findall(r"\b[A-Za-z][A-Za-z0-9\-]{3,}\b", text or ""):
+        low = match.lower()
+        if low in _QUERY_STOP or low in skip or low in seen:
+            continue
+        looks_like_entity = any(ch.isdigit() for ch in match) or "-" in match or len(match) >= 6
+        if not looks_like_entity:
+            continue
+        seen.add(low)
+        found.append(match)
+        if len(found) >= 4:
+            break
+    return found
+
+
+def _rxnorm_aliases(name: str, timeout: float = 3.0) -> List[str]:
+    """Brand, ingredient, and synonym names from the public RxNorm API."""
+    response = requests.get(
+        "https://rxnav.nlm.nih.gov/REST/drugs.json",
+        params={"name": name},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    aliases: List[str] = []
+    seen: Set[str] = {name.strip().lower()}
+    groups = ((response.json().get("drugGroup") or {}).get("conceptGroup")) or []
+    for group in groups:
+        for concept in group.get("conceptProperties") or []:
+            for label in (concept.get("name"), concept.get("synonym")):
+                cleaned = re.sub(r"\s+", " ", (label or "").strip())
+                low = cleaned.lower()
+                if cleaned and low not in seen:
+                    seen.add(low)
+                    aliases.append(cleaned)
+            if len(aliases) >= 4:
+                return aliases
+    return aliases
+
+
+def _mesh_aliases(term: str, timeout: float = 3.0) -> List[str]:
+    """MeSH headings for a term the local registry did not already match."""
+    search = requests.get(
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+        params={"db": "mesh", "term": term, "retmode": "json", "retmax": 2},
+        timeout=timeout,
+    )
+    search.raise_for_status()
+    id_list = ((search.json().get("esearchresult") or {}).get("idlist")) or []
+    if not id_list:
+        return []
+    summary = requests.get(
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
+        params={"db": "mesh", "id": ",".join(id_list[:2]), "retmode": "json"},
+        timeout=timeout,
+    )
+    summary.raise_for_status()
+    result_map = summary.json().get("result") or {}
+    aliases: List[str] = []
+    seen: Set[str] = {term.strip().lower()}
+    for uid in id_list[:2]:
+        entry = result_map.get(str(uid)) or {}
+        heading = ((entry.get("ds_meshterms") or [None])[0] or "").strip()
+        if not heading:
+            heading = (entry.get("title") or "").strip()
+        low = heading.lower()
+        if heading and low not in seen:
+            seen.add(low)
+            aliases.append(heading)
+    return aliases
+
+
+def external_expansion_terms(text: str, skip: Set[str] | None = None, limit: int = 4) -> List[str]:
+    """RxNorm then MeSH aliases for entity-like tokens missing from the local registry."""
+    if limit <= 0 or not _external_lookup_enabled():
+        return []
+    extras: List[str] = []
+    have = {item.strip().lower() for item in (skip or set()) if str(item).strip()}
+    for term in _candidate_terms(text, have):
+        key = term.strip().lower()
+        if key in _EXTERNAL_CACHE:
+            found = _EXTERNAL_CACHE[key]
+        else:
+            found = []
+            try:
+                found = _rxnorm_aliases(term)
+            except Exception:
+                found = []
+            if not found:
+                try:
+                    found = _mesh_aliases(term)
+                except Exception:
+                    found = []
+            _EXTERNAL_CACHE[key] = found
+        for alias in found:
+            low = alias.strip().lower()
+            if not low or low in have:
+                continue
+            have.add(low)
+            extras.append(alias.strip())
+            if len(extras) >= limit:
+                return extras
+    return extras
+
+
+def query_expansion_terms(text: str, max_extra_terms: int = 6) -> List[str]:
+    """Local registry aliases, then RxNorm/MeSH for names the registry does not cover."""
+    info = normalize_biomedical_text(text, max_extra_terms=max_extra_terms)
+    extras = [str(term).strip() for term in (info.get("expansion_terms") or []) if str(term).strip()]
+    if len(extras) < max_extra_terms:
+        extras.extend(external_expansion_terms(text, skip=set(extras), limit=max_extra_terms - len(extras)))
+    return extras[:max_extra_terms]
+
+
 def expand_query_with_nern(query: str, max_extra_terms: int = 6) -> str:
     """Append canonical names and key aliases for matched biomedical entities in a query."""
     cleaned = re.sub(r"\s+", " ", (query or "").strip())
     if not cleaned:
         return cleaned
-    info = normalize_biomedical_text(cleaned, max_extra_terms=max_extra_terms)
-    extras = info.get("expansion_terms") or []
+    extras = query_expansion_terms(cleaned, max_extra_terms=max_extra_terms)
     if not extras:
         return cleaned
     return f"{cleaned} {' '.join(extras)}"

@@ -61,36 +61,51 @@ def _methods_already_retrieved(docs: Sequence[Document]) -> bool:
     return False
 
 
-def plan_followup_queries(query: str, docs: Sequence[Document], max_queries: int = 2) -> List[str]:
-    """Inspect retrieved chunks for cross-references not already covered and generate follow-up queries."""
+def _followup_scope(text: str) -> str:
+    """Supplementary table and appendix citations are searched in companion PDFs."""
+    if re.search(r"\b(?:table|fig(?:ure)?)\s*s\d|\b(?:appendix|supplement)", text or "", re.IGNORECASE):
+        return "companion"
+    return "main"
+
+
+def plan_followup_steps(query: str, docs: Sequence[Document], max_queries: int = 2) -> List[dict]:
+    """Follow-up searches, each marked main-paper or companion appendix/protocol."""
     combined_text = "\n".join(getattr(d, "page_content", "") or "" for d in (docs or []))
     if not combined_text.strip():
         return []
 
-    followups: List[str] = []
+    steps: List[dict] = []
     seen_q = {(query or "").strip().lower()}
 
-    def _add_q(q: str):
+    def _add_q(q: str, scope: str):
         cleaned = re.sub(r"\s+", " ", (q or "").strip())
         low = cleaned.lower()
-        if cleaned and low not in seen_q and len(followups) < max_queries:
+        if cleaned and low not in seen_q and len(steps) < max_queries:
             seen_q.add(low)
-            followups.append(cleaned)
+            steps.append({"query": cleaned, "scope": scope})
 
     # 1. Table / figure labels cited in the retrieved text but not yet retrieved as a table or figure.
     for ref_match in _TABLE_REF_RE.finditer(combined_text):
         label = re.sub(r"\s+", " ", ref_match.group(0)).strip()
         if _table_label_covered(docs, label):
             continue
-        _add_q(f"{label} {query}")
+        follow = f"{label} {query}"
+        _add_q(follow, _followup_scope(label))
 
     # 2. Subgroup / safety questions need the table plus the definition, not only a results sentence.
     # Match the user question. Matching every retrieved chunk would hop on ordinary OS/PFS papers.
     if _SUBGROUP_REF_RE.search(query or ""):
-        _add_q(f"{query} subgroup table stratification definition")
+        follow = f"{query} subgroup table stratification definition"
+        _add_q(follow, "main")
 
     # 3. Methods / appendix cross-references when that section is not already in the candidate set.
     if _SECTION_REF_RE.search(combined_text) and not _methods_already_retrieved(docs):
-        _add_q(f"{query} methods subgroup eligibility statistical analysis")
+        follow = f"{query} methods subgroup eligibility statistical analysis"
+        _add_q(follow, _followup_scope(combined_text))
 
-    return followups
+    return steps
+
+
+def plan_followup_queries(query: str, docs: Sequence[Document], max_queries: int = 2) -> List[str]:
+    """Inspect retrieved chunks for cross-references not already covered and generate follow-up queries."""
+    return [step["query"] for step in plan_followup_steps(query, docs, max_queries=max_queries)]

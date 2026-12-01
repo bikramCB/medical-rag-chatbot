@@ -4,6 +4,8 @@ import json
 import os
 import re
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -93,6 +95,101 @@ def state_set(namespace: str, key: str, value: dict, ttl_seconds: int = 86400) -
             (_STATE_DIR / f"{r_key}.json").write_text(payload, encoding="utf-8")
         except Exception:
             pass
+
+
+def _process_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    except SystemError:
+        return True
+    return True
+
+
+def _lock_path(name: str) -> Path:
+    safe = _safe_key("lock", name).replace(":", "_")
+    return _STATE_DIR / "locks" / f"{safe}.lock"
+
+
+def _acquire_file_lock(name: str, blocking_timeout: float, lease_seconds: float):
+    path = _lock_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.time() + blocking_timeout
+    while True:
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            os.write(fd, str(os.getpid()).encode("utf-8"))
+            return fd, path
+        except FileExistsError:
+            steal = False
+            try:
+                age = time.time() - path.stat().st_mtime
+                owner = int(path.read_text(encoding="utf-8").strip() or "0")
+                steal = age > lease_seconds or not _process_alive(owner)
+            except (OSError, ValueError):
+                steal = True
+            if steal:
+                try:
+                    path.unlink()
+                    continue
+                except OSError:
+                    pass
+            if time.time() >= deadline:
+                raise TimeoutError(f"Timed out waiting for document lock {name}.")
+            time.sleep(0.2)
+
+
+def _release_file_lock(fd, path: Path) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    try:
+        owner = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    if owner == str(os.getpid()):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+@contextmanager
+def shared_document_lock(name: str, blocking_timeout: float = 900, lease_seconds: float = 900):
+    """One lock per PDF across threads and processes.
+
+    Redis is used when REDIS_URL is set, so separate containers can share it.
+    Otherwise a lock file on the state volume covers every worker on this machine.
+    The Weaviate client itself stays in the process that opened it.
+    """
+    client = _get_redis()
+    if client is not None:
+        lock = client.lock(
+            _safe_key("locks", name),
+            timeout=lease_seconds,
+            blocking_timeout=blocking_timeout,
+        )
+        acquired = lock.acquire(blocking=True)
+        if not acquired:
+            raise TimeoutError(f"Timed out waiting for document lock {name}.")
+        try:
+            yield
+        finally:
+            try:
+                lock.release()
+            except Exception:
+                pass
+        return
+
+    fd, path = _acquire_file_lock(name, blocking_timeout, lease_seconds)
+    try:
+        yield
+    finally:
+        _release_file_lock(fd, path)
 
 
 def _group_chunks_for_map(
