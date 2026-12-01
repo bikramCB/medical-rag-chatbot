@@ -886,6 +886,28 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         self.pdf_file_bytes = None
         gc.collect()
 
+    def ensure_documents_loaded(self):
+        """Load chunks from Weaviate. If that store is empty, read the PDF from disk again."""
+        if self.all_documents:
+            return
+        self._load_data_from_weaviate()
+        if self.all_documents:
+            self.init_error = ""
+            return
+        path = (self.pdf_url or "").split("?")[0]
+        if not path or not os.path.isfile(path):
+            if not self.init_error:
+                self.init_error = "The indexed chunks are gone, and the PDF is not on disk to read again."
+            return
+        print(f"Weaviate has no chunks for {path}. Reading the file again.")
+        with open(path, "rb") as handle:
+            self.pdf_file_bytes = io.BytesIO(handle.read())
+        self._load_and_process_documents()
+        if self.all_documents:
+            self.init_error = ""
+        elif not self.init_error:
+            self.init_error = "The PDF was read again but no text chunks were produced."
+
     def _summarize_long_doc_with_hierarchy(self, documents, instruction: str, direct_char_threshold: int = 14000) -> str:
         """Summarize short inputs in one call and long inputs by section, then synthesize."""
         def _call_llm(prompt: str) -> str:

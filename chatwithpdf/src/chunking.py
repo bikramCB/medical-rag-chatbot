@@ -455,6 +455,7 @@ class ChunkingMixin:
 
         if not raw_docs:
             print("No documents were loaded successfully. Exiting.")
+            self.init_error = "The PDF produced no text. Docling and the fallback parser both returned nothing."
             return
 
         # Sort the documents by page number before processing

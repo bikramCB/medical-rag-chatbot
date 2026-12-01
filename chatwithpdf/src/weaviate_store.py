@@ -265,8 +265,9 @@ class WeaviateStoreMixin:
                 except Exception as e:
                     print(f"Warning: Could not retrieve model info from existing collection's description: {e}")
 
-            # Re-index if collection exists but model is different
-            if collection_exists and stored_model_name != embedding_model_name():
+            # Re-index only when the collection itself records a different model.
+            # A missing description is not proof of a mismatch, and deleting it drops the paper.
+            if collection_exists and stored_model_name and stored_model_name != embedding_model_name():
                 print(f"Collection '{self.weaviate_class_name}' exists but was created with a different embedding model ('{stored_model_name}').")
                 print("Deleting collection to re-index with the current model.")
                 self.weaviate_client.collections.delete(self.weaviate_class_name)
@@ -419,6 +420,13 @@ class WeaviateStoreMixin:
         if not self.weaviate_client or not self.weaviate_client.is_ready():
             print("ERROR: Weaviate client is not ready in _index_chunks_in_weaviate.")
             return
+
+        if not self.weaviate_client.collections.exists(self.weaviate_class_name):
+            print(f"Collection '{self.weaviate_class_name}' is missing. Creating it before indexing.")
+            self._setup_weaviate_schema()
+            if not self.weaviate_client.collections.exists(self.weaviate_class_name):
+                print(f"ERROR: Collection '{self.weaviate_class_name}' was not created.")
+                return
 
         print(f"Indexing {len(self.all_documents)} chunks...")
 
@@ -604,12 +612,9 @@ class WeaviateStoreMixin:
         collection = self.weaviate_client.collections.get(class_name)
         conditions = []
         if exclude_references:
-            conditions.append(
-                Filter.any_of([
-                    Filter.by_property("section_category").not_equal("References"),
-                    Filter.by_property("section_category").is_none(True),
-                ])
-            )
+            # is_none() needs indexNullState on the Weaviate 1.27 server. That index is off,
+            # and the server rejects the whole search. Chunks are stored with a section label.
+            conditions.append(Filter.by_property("section_category").not_equal("References"))
         if study_id:
             conditions.append(Filter.by_property("study_id").equal(study_id))
         if doc_roles:
@@ -653,4 +658,22 @@ class WeaviateStoreMixin:
 
         except Exception as e:
             print(f"Error during native search: {e}")
-            return []
+            if search_filter is None:
+                return []
+            try:
+                response = collection.query.hybrid(
+                    query=query,
+                    vector=query_vector,
+                    fusion_type=HybridFusion.RANKED,
+                    limit=k,
+                    return_metadata=["score"],
+                )
+                docs = []
+                for obj in response.objects:
+                    metadata = metadata_from_properties(obj.properties)
+                    docs.append(Document(page_content=obj.properties["text"], metadata=metadata))
+                print(f"Hybrid search without filters returned {len(docs)} chunks.")
+                return docs
+            except Exception as retry_error:
+                print(f"Error during unfiltered search: {retry_error}")
+                return []
