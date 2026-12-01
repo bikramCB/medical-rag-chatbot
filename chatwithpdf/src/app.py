@@ -104,7 +104,7 @@ def _load_bot(pdf_url: str, force: bool = False):
         chatbot_cache[normalized] = chatbot
     elif not chatbot.all_documents:
         logger.info("Reloading chunks for %s from Weaviate", pdf_url)
-        chatbot._load_data_from_weaviate()
+        chatbot.ensure_documents_loaded()
         if not chatbot.all_documents:
             raise RuntimeError(_startup_error(chatbot, pdf_url))
     record = _remember_document(chatbot, normalized)
