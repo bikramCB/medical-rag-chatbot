@@ -119,6 +119,56 @@ def show_appraisal(card: dict):
         st.error(appraisal["error"])
 
 
+def render_study_bundle_panel():
+    """Allow attaching supplementary appendix and protocol PDFs under one study bundle."""
+    main_pdf = st.session_state.get("pdf_url") or ""
+    with st.expander("Study bundle (Appendix / Protocol)"):
+        if not main_pdf:
+            st.caption("Upload a main paper PDF first to attach supplements or protocols.")
+            return
+
+        supp_files = st.file_uploader(
+            "Supplementary appendix PDF(s)",
+            type=["pdf"],
+            accept_multiple_files=True,
+            key="bundle_supp_files",
+        )
+        proto_files = st.file_uploader(
+            "Protocol / SAP PDF(s)",
+            type=["pdf"],
+            accept_multiple_files=True,
+            key="bundle_proto_files",
+        )
+
+        if st.button("Build study bundle", key="build_bundle_btn"):
+            supp_paths = [save_upload(f, f.name) for f in (supp_files or [])]
+            proto_paths = [save_upload(f, f.name) for f in (proto_files or [])]
+            with st.spinner("Indexing main paper with supplementary/protocol files..."):
+                try:
+                    res = post_json(
+                        "/bundle",
+                        {
+                            "main_pdf": main_pdf,
+                            "supplement_pdfs": supp_paths,
+                            "protocol_pdfs": proto_paths,
+                            "force": False,
+                        },
+                        timeout=900,
+                    )
+                    st.session_state["study_bundle"] = res.get("bundle") or {}
+                    if res.get("evidence_card"):
+                        st.session_state["card"] = res["evidence_card"]
+                    st.success(f"Bundle ready: `{res.get('study_id')}`")
+                except Exception as exc:
+                    st.error(str(exc))
+
+        active_bundle = st.session_state.get("study_bundle") or {}
+        if active_bundle.get("study_id"):
+            st.caption(f"Active study_id: `{active_bundle['study_id']}`")
+            for m in active_bundle.get("members") or []:
+                st.caption(f"- [{m.get('doc_role')}] {Path(m.get('pdf_url') or '').name} ({m.get('chunk_count', 0)} chunks)")
+                
+
 def show_live(card: dict):
     live = card.get("live_evidence") or {}
     if not live:
