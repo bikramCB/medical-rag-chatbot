@@ -3,7 +3,7 @@ from pdf_chatbot_api_format import PaperChatBot, generate_details_for_chatbot, E
 from highlight_pdf import paint_citation_boxes
 from matrix import build_matrix
 from pathlib import Path
-from stateless_synthesis import state_get, state_set, stateless_mode
+from stateless_synthesis import shared_document_lock, state_get, state_set, stateless_mode
 import os
 import logging
 import concurrent.futures
@@ -29,8 +29,9 @@ def _startup_error(chatbot, pdf_url: str) -> str:
 def health():
     return jsonify({"status": "ok"})
 
-# Process-local Weaviate clients, keyed by PDF. Chunk text is not the source of truth:
-# stateless mode drops it after each request and reloads it from Weaviate.
+# Weaviate clients stay in this process because each one holds a live gRPC connection.
+# Chunk text is not the source of truth: stateless mode drops it and reloads from Weaviate.
+# shared_document_lock serializes the same PDF across threads, workers, and containers.
 chatbot_cache = {}
 _BOT_LOCKS = {}
 _BOT_LOCKS_GUARD = threading.Lock()
@@ -43,6 +44,27 @@ def _lock_for(normalized_pdf_url: str):
             lock = threading.Lock()
             _BOT_LOCKS[normalized_pdf_url] = lock
         return lock
+
+
+def _apply_requested_study(chatbot, record: dict, pdf_url: str, requested: str) -> dict:
+    """Use the study_id the UI sent when that bundle actually contains this PDF."""
+    requested = (requested or "").strip()
+    if not requested:
+        return record
+    from study_bundle import load_study_bundle
+    bundle = load_study_bundle(requested) or {}
+    target = pdf_url.split("?")[0]
+    members = [bundle.get("main_pdf") or ""]
+    members.extend((member.get("pdf_url") or "") for member in (bundle.get("members") or []))
+    if target not in {item.split("?")[0] for item in members if item}:
+        logger.info("Ignoring study_id %s because it does not contain %s", requested, target)
+        return record
+    chatbot.study_id = requested
+    chatbot._cached_study_bundle = bundle
+    record["study_id"] = requested
+    state_set("documents", record.get("doc_id") or record.get("pdf_url") or target, record)
+    state_set("documents_by_url", record.get("pdf_url") or target, record)
+    return record
 
 
 def _document_record(chatbot, pdf_url: str) -> dict:
@@ -96,8 +118,9 @@ def _document_bot(pdf_url: str, force: bool = False):
     lock.acquire()
     chatbot = None
     try:
-        chatbot, docs, record = _load_bot(pdf_url, force=force)
-        yield chatbot, docs, record
+        with shared_document_lock(normalized):
+            chatbot, docs, record = _load_bot(pdf_url, force=force)
+            yield chatbot, docs, record
     finally:
         if chatbot is not None and stateless_mode():
             chatbot.release_loaded_text()
@@ -137,6 +160,7 @@ def chat_endpoint():
     pdf_url = data.get('pdf_url')
     query = data.get('query')
     session_id = (data.get("session_id") or "").strip()
+    requested_study = (data.get("study_id") or "").strip()
     request_history = data.get('history') or []
 
     if not pdf_url or not query:
@@ -144,6 +168,7 @@ def chat_endpoint():
 
     try:
         with _document_bot(pdf_url) as (chatbot, _docs, record):
+            record = _apply_requested_study(chatbot, record, pdf_url, requested_study)
             history = _session_history(pdf_url, session_id, request_history)
             result = chatbot.chat(query, history)
             _store_session(pdf_url, session_id, record, history, query, result.get("answer") or "")

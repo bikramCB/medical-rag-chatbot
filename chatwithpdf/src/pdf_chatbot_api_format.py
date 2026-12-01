@@ -360,15 +360,15 @@ def _expand_query_with_biomedical_nern(
         return cleaned
     detect_in = source_text if source_text is not None else cleaned
     try:
-        from biomedical_nern import normalize_biomedical_text
-        info = normalize_biomedical_text(detect_in, max_extra_terms=max_extra_terms)
+        from biomedical_nern import query_expansion_terms
+        info_terms = query_expansion_terms(detect_in, max_extra_terms=max_extra_terms)
     except Exception as exc:
         print(f"WARNING: NERN query expansion skipped ({exc}).")
         return cleaned
 
     extras = []
     lowered = cleaned.lower()
-    for term in info.get("expansion_terms") or []:
+    for term in info_terms:
         alias = str(term).strip()
         low = alias.lower()
         if not low or low in lowered:
@@ -777,19 +777,38 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
 
         hops_used = 0
         try:
-            from multi_hop import plan_followup_queries
+            from multi_hop import plan_followup_steps
             while hops_used < max_hops:
-                followup_queries = plan_followup_queries(effective_raw, docs, max_queries=2)
-                if not followup_queries:
+                steps = plan_followup_steps(effective_raw, docs, max_queries=2)
+                if not steps:
                     break
-                print(f"Multi-hop {hops_used + 1}: {followup_queries}")
+                print(f"Multi-hop {hops_used + 1}: {steps}")
                 added_any = False
-                for followup in followup_queries:
+                for step in steps:
+                    followup = step["query"]
                     extra = self._perform_hybrid_search(
                         followup,
                         k=max(6, k // 2),
                         exclude_references=True,
                     )
+                    if step.get("scope") == "companion" and study_id:
+                        for member in bundle.get("members") or []:
+                            role = (member.get("doc_role") or "").strip().lower()
+                            pdf_path = (member.get("pdf_url") or "").strip()
+                            if role not in {"supplement", "protocol"} or not pdf_path or not os.path.isfile(pdf_path):
+                                continue
+                            if os.path.normcase(os.path.abspath(pdf_path)) == os.path.normcase(os.path.abspath(self.pdf_url)):
+                                continue
+                            companion = self._perform_hybrid_search(
+                                followup,
+                                k=max(6, k // 2),
+                                exclude_references=True,
+                                collection_name=self._weaviate_class_for_pdf(pdf_path),
+                            )
+                            for doc in companion:
+                                doc.metadata["doc_role"] = role
+                                doc.metadata["study_id"] = study_id
+                            extra.extend(companion)
                     before_len = len(docs)
                     docs = merge_unique_documents(docs, extra, max_total=k + 12)
                     if len(docs) > before_len:

@@ -292,12 +292,16 @@ if uploaded is not None:
         st.session_state["card"] = {}
         st.session_state["chat_result"] = {}
         st.session_state["history"] = []
+        st.session_state["study_bundle"] = {}
         with st.spinner("Reading the paper. The first load parses, indexes, and checks outside sources."):
             try:
                 st.session_state["card"] = post_json("/scorecard", {"pdf_url": pdf_url, "force": False})
                 st.session_state["card_error"] = ""
             except Exception as exc:
                 st.session_state["card_error"] = str(exc)
+
+with st.sidebar:
+    render_study_bundle_panel()
 
 card = st.session_state.get("card") or {}
 if st.session_state.get("card_error"):
@@ -365,7 +369,13 @@ with chat_tab:
                     prior.append({"human": messages[index]["content"], "ai": messages[index + 1]["content"]})
             with st.spinner("Answering from the indexed paper."):
                 try:
-                    result = post_json("/chat", {"pdf_url": pdf_url, "query": question, "history": prior})
+                    payload = {"pdf_url": pdf_url, "query": question, "history": prior}
+                    study_id = ((st.session_state.get("study_bundle") or {}).get("study_id") or "").strip()
+                    if not study_id:
+                        study_id = ((st.session_state.get("card") or {}).get("study_id") or "").strip()
+                    if study_id:
+                        payload["study_id"] = study_id
+                    result = post_json("/chat", payload)
                     st.session_state["chat_result"] = result
                     st.session_state["history"].append({"role": "assistant", "content": result.get("answer") or ""})
                     if result.get("evidence_card"):
