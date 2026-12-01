@@ -141,8 +141,8 @@ def render_study_bundle_panel():
         )
 
         if st.button("Build study bundle", key="build_bundle_btn"):
-            supp_paths = [save_upload(f, f.name) for f in (supp_files or [])]
-            proto_paths = [save_upload(f, f.name) for f in (proto_files or [])]
+            supp_paths = [save_upload(f, f"supplement_{index}_{f.name}") for index, f in enumerate(supp_files or [])]
+            proto_paths = [save_upload(f, f"protocol_{index}_{f.name}") for index, f in enumerate(proto_files or [])]
             with st.spinner("Indexing main paper with supplementary/protocol files..."):
                 try:
                     res = post_json(
