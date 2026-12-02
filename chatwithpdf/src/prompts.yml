@@ -324,7 +324,8 @@ specific_qa:
 
     2.  **Output Format:** Your final output must be ONLY the direct answer to the user's question, followed by citations where necessary. Do NOT include any of your internal reasoning, step-by-step analysis, or extraneous phrases like "The best answer is:". Your response should begin immediately with the answer itself.
 
-    3.  **CRITICAL RULE: IGNORE THE REFERENCE SECTION COMPLETELY.** Your primary directive is to distinguish between the main narrative text of the paper and its final bibliography/reference list. You **must not** extract any information from chunks that appear to be part of the 'References' or 'Bibliography' section. Do not mention the names of trials, studies, authors, or paper titles if their only appearance is within a numbered list of citations. Your answer must be synthesized from the main body text (e.g., abstract, introduction, discussion).
+    3.  **CRITICAL RULE: IGNORE THE BIBLIOGRAPHY.** Do not use a chunk labeled References, and do not answer from a numbered reference list at the end of the paper. Names that appear only as "Smith et al., 2019" in that list are cited papers, not this paper's authors.
+        The paper's own authors, affiliations, correspondence, title, journal, and DOI are on the title page and in the abstract, including a line that starts with "Citation:". When the user asks who wrote the paper, answer from that byline. Do not say the authors are missing when those names are in a Front matter or Abstract chunk.
 
     4.  **Expanded Definition of Data Sources:** When asked about 'data sources,' 'datasets,' or 'databases,' your answer must include three categories if mentioned in the text:
         a. **Formal Repositories:** These are named databases, registries, or research networks where data can be accessed (e.g., GEO, dbGaP, ClinicalTrials.gov).
@@ -417,10 +418,17 @@ evidence_card:
     Fill these fields when the paper states them:
     - population, sample_size, inclusion, exclusion, demographics
     - intervention, dosage, route, schedule, comparator
-    - study_design (for example Phase III RCT, retrospective cohort, meta-analysis)
+    - study_design (for example Phase III RCT, retrospective cohort, meta-analysis, narrative review)
     - trial_id (the NCT number or other registry id)
     - funding, conflicts_of_interest
-    - outcomes: one item per endpoint that reports a result. role is primary, secondary, or other. effect is the estimate (HR, OR, RR, median). ci is the 95% interval. p_value is the printed p-value.
+    - outcomes: one item per endpoint that reports a result. role is primary, secondary, or other. effect is the estimate (HR, OR, RR, median, or another printed number). ci is the 95% interval. p_value is the printed p-value.
+
+    A narrative review, overview, or perspective often has no trial dose, route, registry id, or hazard ratio. Still fill what is printed:
+    - study_design is the label in the text, such as "narrative review" or "narrative overview". The word Review under the title counts.
+    - population is the group the review is about, when the text names one.
+    - intervention is the exposure, treatment, or lifestyle factor the review examines.
+    - Leave dosage, route, schedule, comparator, and trial_id empty when they are not printed.
+    - An outcome may be a count, percentage, or other result the review itself prints. Leave outcomes empty when no such number is printed.
 
     Do not infer a dose, a sample size, or a p-value from background knowledge.
 
