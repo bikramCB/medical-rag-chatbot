@@ -42,7 +42,14 @@ for _env_path in (
 load_dotenv()
 
 from chunking import ChunkingMixin
-from evidence import extract_evidence_card, grounded_field_count, load_cached_card, save_card
+from evidence import (
+    extract_evidence_card,
+    grounded_field_count,
+    is_paper_metadata_question,
+    load_cached_card,
+    opening_documents,
+    save_card,
+)
 from multi_hop import merge_unique_documents
 from stats_audit import audit_claim
 from weaviate_store import (
@@ -829,7 +836,12 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         """Hybrid search, bounded follow-up hops, then a cross-encoder keeps the top chunks."""
         candidate_k = int(os.getenv("RETRIEVAL_CANDIDATES", "40"))
         max_hops = int(os.getenv("RETRIEVAL_MAX_HOPS", "2"))
-        expanded = self._expand_medical_query(standalone_question)
+        # "Who are the authors?" is answered from the byline. Medical expansion
+        # pulls lifestyle or disease chunks and the title page never reaches the model.
+        if is_paper_metadata_question(standalone_question):
+            expanded = standalone_question
+        else:
+            expanded = self._expand_medical_query(standalone_question)
         docs = self._retrieve_with_multi_hop(
             search_query=expanded,
             raw_query=standalone_question,
@@ -837,6 +849,12 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             max_hops=max_hops,
         )
         kept = rerank_documents(standalone_question, docs, top_n=top_k, device=self.device)
+        if is_paper_metadata_question(standalone_question):
+            kept = merge_unique_documents(
+                opening_documents(self.all_documents),
+                kept,
+                max_total=top_k + 6,
+            )
         print(f"Two-stage retrieval kept {len(kept)} of {len(docs)} candidates.")
         return kept
 

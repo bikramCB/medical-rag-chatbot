@@ -78,6 +78,48 @@ def test_quote_grounding_accepts_pdf_dashes_and_thousands_separators():
     assert grounded["page"] == 3
 
 
+def test_review_scorecard_keeps_the_title_page_when_methods_are_absent():
+    from evidence import render_evidence_context, select_evidence_chunks
+
+    title_page = (
+        "Review\nHelen Knaggs and Edwin D. Lephart\n"
+        "Abstract: The narrative for this overview focuses on four lifestyle factors "
+        "that can improve dermal health."
+    )
+    documents = [
+        Document(page_content=title_page, metadata={"page_number": 1, "chunk_index": 0, "section_category": "Front matter", "element_type": "NarrativeText"}),
+        Document(page_content="This narrative overview examines lifestyle factors and skin aging.", metadata={"page_number": 2, "chunk_index": 1, "section_category": "Introduction", "element_type": "NarrativeText"}),
+        Document(page_content="Table 1. Nutrient influence on skin.", metadata={"page_number": 14, "chunk_index": 2, "section_category": "Introduction", "element_type": "Table"}),
+        Document(page_content="This work was funded by the university.", metadata={"page_number": 20, "chunk_index": 3, "section_category": "Funding/COI", "element_type": "NarrativeText"}),
+    ]
+    selected = select_evidence_chunks(documents)
+    sections = [doc.metadata["section_category"] for doc in selected]
+    assert "Front matter" in sections
+    assert "Funding/COI" in sections
+    rendered = render_evidence_context(selected)
+    assert "Helen Knaggs" in rendered
+    assert "narrative for this overview" in rendered
+
+
+def test_author_question_pins_the_title_page():
+    from evidence import is_paper_metadata_question, opening_documents
+    from multi_hop import merge_unique_documents
+
+    assert is_paper_metadata_question("who are the authors of this paper?")
+    assert not is_paper_metadata_question("what lifestyle factors reduce skin aging?")
+    title = Document(
+        page_content="Helen Knaggs and Edwin D. Lephart",
+        metadata={"page_number": 1, "chunk_index": 0, "section_category": "Front matter"},
+    )
+    later = Document(
+        page_content="This narrative overview examines lifestyle factors.",
+        metadata={"page_number": 2, "chunk_index": 1, "section_category": "Introduction"},
+    )
+    pinned = merge_unique_documents(opening_documents([title, later]), [later], max_total=8)
+    assert pinned[0].page_content.startswith("Helen Knaggs")
+    assert later in pinned
+
+
 def test_quote_grounding_drops_a_quote_that_is_not_in_the_chunk():
     from evidence import ground_source
 

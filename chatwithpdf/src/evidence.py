@@ -13,7 +13,12 @@ from pydantic import BaseModel, Field
 from stats_audit import audit_estimate
 
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?(?:\s*%)?")
-_PREFERRED_SECTIONS = {"Abstract", "Methods", "Results", "Funding/COI"}
+_CORE_SECTIONS = {"Abstract", "Methods", "Results", "Discussion", "Limitations", "Funding/COI"}
+_OPENING_SECTIONS = {"Front matter", "Abstract"}
+_METADATA_QUESTION_RE = re.compile(
+    r"\b(authors?|co-?authors?|who wrote|wrote this|affiliations?|corresponding author|e-?mail|what is the title|doi)\b",
+    re.IGNORECASE,
+)
 _SCORECARD_DIR = Path(__file__).resolve().parent.parent / "scorecards"
 _FIELD_NAMES = (
     "population",
@@ -135,16 +140,70 @@ def _document_order(documents):
     ))
 
 
+def _section_name(doc) -> str:
+    return doc.metadata.get("section_category") or ""
+
+
+def _page_number(doc) -> int:
+    page = doc.metadata.get("page_number")
+    return page if isinstance(page, int) else 99
+
+
+def is_paper_metadata_question(question: str) -> bool:
+    """Author, title, affiliation, and DOI questions live on the title page."""
+    return _METADATA_QUESTION_RE.search(question or "") is not None
+
+
+def opening_documents(documents, page_limit: int = 2):
+    """Title page and abstract. A review states its design and its authors here."""
+    chosen = []
+    for doc in _document_order(documents):
+        if _section_name(doc) == "References":
+            continue
+        if _section_name(doc) in _OPENING_SECTIONS or _page_number(doc) <= page_limit:
+            chosen.append(doc)
+    return chosen
+
+
 def select_evidence_chunks(documents, limit: int = 24):
-    """Keep tables even when the Methods section is long, then fill with preferred sections."""
+    """Keep the title page, tables, and study sections.
+
+    A narrative review often has no Methods or Results heading. Its abstract and
+    introduction are then the only place the design and the factors under review
+    are printed, so those chunks are kept when a trial body is absent.
+    """
     tables = [doc for doc in documents if (doc.metadata.get("element_type") or "") == "Table"]
-    preferred = [
+    opening_ids = {id(doc) for doc in opening_documents(documents)}
+    opening = [doc for doc in documents if id(doc) in opening_ids and doc not in tables]
+    core = [
         doc for doc in documents
-        if doc not in tables and (doc.metadata.get("section_category") or "") in _PREFERRED_SECTIONS
+        if doc not in tables and _section_name(doc) in _CORE_SECTIONS
     ]
-    chosen = _document_order(tables)[:8]
-    room = max(0, limit - len(chosen))
-    chosen.extend(_document_order(preferred)[:room])
+    chosen = []
+    seen = set()
+
+    def add(docs, cap):
+        if cap <= 0:
+            return
+        added = 0
+        for doc in _document_order(docs):
+            marker = id(doc)
+            if marker in seen:
+                continue
+            if len(chosen) >= limit or added >= cap:
+                break
+            chosen.append(doc)
+            seen.add(marker)
+            added += 1
+
+    add(opening, 4)
+    add(tables, 6)
+    add(core, limit)
+    labels = {_section_name(doc) for doc in chosen}
+    has_trial_body = bool(labels & {"Methods", "Results"})
+    if not has_trial_body or len(chosen) < min(8, len(documents)):
+        rest = [doc for doc in documents if _section_name(doc) != "References"]
+        add(rest, limit)
     if not chosen:
         chosen = list(documents)
     return _document_order(chosen)[:limit]
@@ -155,7 +214,13 @@ def render_evidence_context(documents, chars_per_chunk: int = 1200) -> str:
     for index, doc in enumerate(documents):
         section = doc.metadata.get("section_category", "Front matter")
         page = doc.metadata.get("page_number", "N/A")
-        limit = 4000 if (doc.metadata.get("element_type") or "") == "Table" else chars_per_chunk
+        if (doc.metadata.get("element_type") or "") == "Table":
+            limit = 4000
+        elif section in _OPENING_SECTIONS or (isinstance(page, int) and page <= 2):
+            # The byline and the abstract share one chunk. 1200 characters stops before the design.
+            limit = 4000
+        else:
+            limit = chars_per_chunk
         text = (doc.page_content or "")[:limit]
         parts.append(f"### CHUNK_{index}\nSection: {section}\nPage: {page}\n{text}")
     return "\n\n".join(parts)
