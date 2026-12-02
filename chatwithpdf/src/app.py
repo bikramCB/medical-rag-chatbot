@@ -1,13 +1,14 @@
 from flask import Flask, Response, request, jsonify
 from pdf_chatbot_api_format import PaperChatBot, generate_details_for_chatbot, EmbeddingGenerationError, get_prompt
 from highlight_pdf import paint_citation_boxes
-from matrix import build_matrix
+from matrix import build_matrix, unique_pdf_urls
 from pathlib import Path
 from stateless_synthesis import shared_document_lock, state_get, state_set, stateless_mode
 import os
 import logging
 import concurrent.futures
 import threading
+import hashlib
 from contextlib import contextmanager
 import requests
 
@@ -89,13 +90,48 @@ def _remember_document(chatbot, pdf_url: str) -> dict:
     return record
 
 
+def _clean_pdf_url(pdf_url: str) -> str:
+    cleaned = (pdf_url or "").strip().strip("'\"")
+    return cleaned.replace("/'", "/")
+
+
+def _file_sha256(path: str) -> str:
+    if not path or not os.path.isfile(path):
+        return ""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _drop_cached_bot(normalized: str):
+    chatbot = chatbot_cache.pop(normalized, None)
+    client = getattr(chatbot, "weaviate_client", None)
+    if client is not None:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 def _load_bot(pdf_url: str, force: bool = False):
     """Open the PDF's Weaviate client. Identity comes from the request and the shared store."""
-    normalized = pdf_url.split("?")[0]
+    normalized = _clean_pdf_url(pdf_url).split("?")[0]
+    pdf_url = normalized
     known = state_get("documents_by_url", normalized)
     if known:
         logger.info("Resolved doc_id=%s study_id=%s", known.get("doc_id"), known.get("study_id"))
-    chatbot = None if force else chatbot_cache.get(normalized)
+    on_disk = _file_sha256(normalized)
+    if force:
+        _drop_cached_bot(normalized)
+        chatbot = None
+    else:
+        chatbot = chatbot_cache.get(normalized)
+    if chatbot is not None and on_disk and getattr(chatbot, "rag_index_name", "") != on_disk:
+        logger.info("File bytes changed for %s. Dropping the cached reader.", normalized)
+        _drop_cached_bot(normalized)
+        chatbot = None
     if chatbot is None:
         logger.info("Creating chatbot for %s", pdf_url)
         chatbot = PaperChatBot(pdf_url=pdf_url)
@@ -113,7 +149,8 @@ def _load_bot(pdf_url: str, force: bool = False):
 
 @contextmanager
 def _document_bot(pdf_url: str, force: bool = False):
-    normalized = pdf_url.split("?")[0]
+    normalized = _clean_pdf_url(pdf_url).split("?")[0]
+    pdf_url = normalized
     lock = _lock_for(normalized)
     lock.acquire()
     chatbot = None
@@ -225,6 +262,7 @@ def scorecard_endpoint():
         with _document_bot(pdf_url) as (chatbot, _docs, record):
             card = chatbot.get_evidence_card(force=bool(data.get("force")))
             card["doc_id"] = record.get("doc_id") or ""
+            card["chunk_count"] = record.get("chunk_count") or 0
             if record.get("study_id"):
                 card["study_id"] = record["study_id"]
         return jsonify(card)
@@ -247,19 +285,24 @@ def matrix_endpoint():
     pdf_urls = data.get("pdf_urls")
     if not pdf_urls or not isinstance(pdf_urls, list):
         return jsonify({"error": "Missing 'pdf_urls' list in request body"}), 400
+    pdf_urls, dropped = unique_pdf_urls(pdf_urls)
     cards = []
     errors = []
     for pdf_url in pdf_urls:
-        if not pdf_url or not str(pdf_url).strip():
-            continue
         try:
-            with _document_bot(pdf_url) as (chatbot, _docs, _record):
-                cards.append(chatbot.get_evidence_card(force=bool(data.get("force"))))
+            with _document_bot(pdf_url) as (chatbot, _docs, record):
+                card = chatbot.get_evidence_card(force=bool(data.get("force")))
+                card["chunk_count"] = record.get("chunk_count") or 0
+                if card.get("error"):
+                    errors.append({"source_pdf": pdf_url, "error": card["error"]})
+                else:
+                    cards.append(card)
         except Exception as exc:
             logger.exception(f"Matrix skipped {pdf_url}")
             errors.append({"source_pdf": pdf_url, "error": str(exc)})
     matrix = build_matrix(cards)
     matrix["errors"] = errors
+    matrix["dropped_duplicates"] = dropped
     return jsonify(matrix)
 
 

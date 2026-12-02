@@ -5,11 +5,14 @@ Start the API first, from the src directory:
 Then:
     streamlit run streamlit_app.py
 """
+import hashlib
 import os
 from pathlib import Path
 
 import requests
 import streamlit as st
+
+from matrix import unique_pdf_urls
 
 ROOT = Path(__file__).resolve().parent
 UPLOADS = ROOT / "uploads"
@@ -48,10 +51,82 @@ def post_json(path: str, payload: dict, timeout: int = 600):
 
 
 def save_upload(uploaded, name: str) -> str:
+    """Store a PDF without replacing a different paper that already uses this filename."""
     UPLOADS.mkdir(exist_ok=True)
+    data = uploaded.getvalue()
     target = UPLOADS / name
-    target.write_bytes(uploaded.getvalue())
+    if target.exists() and target.read_bytes() != data:
+        digest = hashlib.sha256(data).hexdigest()[:8]
+        target = UPLOADS / f"{Path(name).stem}_{digest}{Path(name).suffix}"
+    target.write_bytes(data)
     return str(target.resolve())
+
+
+def _remember_paper(path: str, name: str) -> bool:
+    library = st.session_state.setdefault("library", [])
+    if any(item["path"] == path for item in library):
+        return False
+    library.append({"name": name or Path(path).name, "path": path})
+    st.session_state["library"] = library
+    return True
+
+
+def _library_index(path: str) -> int:
+    for index, item in enumerate(st.session_state.get("library") or []):
+        if item["path"] == path:
+            return index
+    return 0
+
+
+def _absorb_uploads(files) -> list:
+    """Add each new PDF to the session library. A later upload does not erase the earlier one."""
+    seen = st.session_state.setdefault("seen_uploads", [])
+    added = []
+    for item in files or []:
+        if item is None:
+            continue
+        token = hashlib.sha256(item.getvalue()).hexdigest()
+        path = save_upload(item, item.name)
+        if token not in seen:
+            seen.append(token)
+        if _remember_paper(path, item.name):
+            added.append(path)
+    st.session_state["seen_uploads"] = seen
+    return added
+
+
+def _card_is_blank(card: dict) -> bool:
+    if not card or card.get("error"):
+        return False
+    if any(field_value(card, name) for name in PICO_FIELDS):
+        return False
+    return not (card.get("outcomes") or [])
+
+
+def _load_scorecard(path: str, force: bool = False):
+    previous = st.session_state.get("pdf_url")
+    try:
+        card = post_json("/scorecard", {"pdf_url": path, "force": force})
+        if not force and _card_is_blank(card) and not st.session_state.get(f"retried:{path}"):
+            st.session_state[f"retried:{path}"] = True
+            card = post_json("/scorecard", {"pdf_url": path, "force": True})
+        st.session_state["card"] = card
+        st.session_state["card_error"] = ""
+        st.session_state["scored_pdf"] = path
+        st.session_state["pdf_url"] = path
+        if previous != path:
+            st.session_state["chat_result"] = {}
+            st.session_state["history"] = []
+            st.session_state["study_bundle"] = {}
+    except Exception as exc:
+        st.session_state["card_error"] = f"{Path(path).name}: {exc}"
+
+
+def _sync_papers_text():
+    library_text = "\n".join(item["path"] for item in st.session_state.get("library") or [])
+    if st.session_state.get("_library_text") != library_text:
+        st.session_state["papers_text"] = library_text
+        st.session_state["_library_text"] = library_text
 
 
 def field_value(card: dict, name: str) -> str:
@@ -62,6 +137,11 @@ def field_value(card: dict, name: str) -> str:
 
 
 def show_card(card: dict):
+    if card.get("error"):
+        st.error(card["error"])
+    active = st.session_state.get("pdf_url") or card.get("source_pdf") or ""
+    if active:
+        st.caption(f"Scorecard for `{Path(active).name}`")
     rows = []
     for name in PICO_FIELDS:
         value = field_value(card, name)
@@ -93,6 +173,11 @@ def show_card(card: dict):
         st.dataframe(outcome_rows, use_container_width=True, hide_index=True)
     else:
         st.caption("No grounded outcomes. A review with no printed hazard ratio or interval stays blank here.")
+    filled = sum(1 for name in PICO_FIELDS if field_value(card, name))
+    if card and not card.get("error") and filled == 0 and not (card.get("outcomes") or []):
+        chunks = card.get("chunk_count")
+        detail = f"{chunks} chunks are indexed. " if isinstance(chunks, int) else ""
+        st.warning(detail + "Every extracted field was dropped because its quote was not in those chunks. Rebuild scorecard to extract again.")
 
 
 def show_appraisal(card: dict):
@@ -282,25 +367,22 @@ force = False
 
 with st.sidebar:
     uploaded = st.file_uploader("Upload a PDF", type=["pdf"])
-
-if uploaded is not None:
-    token = f"{uploaded.name}:{uploaded.size}"
-    if st.session_state.get("loaded_token") != token:
-        pdf_url = save_upload(uploaded, uploaded.name)
-        st.session_state["pdf_url"] = pdf_url
-        st.session_state["loaded_token"] = token
-        st.session_state["card"] = {}
-        st.session_state["chat_result"] = {}
-        st.session_state["history"] = []
-        st.session_state["study_bundle"] = {}
-        with st.spinner("Reading the paper. The first load parses, indexes, and checks outside sources."):
-            try:
-                st.session_state["card"] = post_json("/scorecard", {"pdf_url": pdf_url, "force": False})
-                st.session_state["card_error"] = ""
-            except Exception as exc:
-                st.session_state["card_error"] = str(exc)
-
-with st.sidebar:
+    added = _absorb_uploads([uploaded] if uploaded is not None else [])
+    library = st.session_state.get("library") or []
+    if added:
+        st.session_state["active_index"] = _library_index(added[-1])
+    if library:
+        st.radio(
+            "Loaded papers",
+            options=list(range(len(library))),
+            format_func=lambda index: f"{index + 1}. {library[index]['name']}",
+            key="active_index",
+        )
+        active_path = library[st.session_state["active_index"]]["path"]
+        rebuild = st.session_state.pop("scorecard_force", False)
+        if rebuild or active_path != st.session_state.get("scored_pdf"):
+            with st.spinner("Reading the paper. The first load parses, indexes, and checks outside sources."):
+                _load_scorecard(active_path, force=rebuild)
     render_study_bundle_panel()
 
 card = st.session_state.get("card") or {}
@@ -314,8 +396,11 @@ score_tab, appraisal_tab, live_tab, stats_tab, matrix_tab, chat_tab = st.tabs(
 with score_tab:
     if card:
         show_card(card)
+        if st.button("Rebuild scorecard"):
+            st.session_state["scorecard_force"] = True
+            st.rerun()
     else:
-        st.info("Load a PDF from the sidebar.")
+        st.info("Load a PDF from the sidebar. Each new upload stays in Loaded papers.")
 
 with appraisal_tab:
     show_appraisal(card)
@@ -327,14 +412,16 @@ with stats_tab:
     show_statistics(card, st.session_state.get("chat_result"))
 
 with matrix_tab:
-    st.write("One path or URL per line. Each paper becomes a row. A disagreement is shown only when both papers print related intervals that do not agree.")
-    default_lines = st.session_state.get("pdf_url") or ""
-    paper_list = st.text_area("Papers", value=default_lines, height=120)
+    st.write("Every PDF uploaded in this session is listed. Each path is one row. A disagreement is shown only when both papers print related intervals that do not agree.")
     extra = st.file_uploader("Add more PDFs", type=["pdf"], accept_multiple_files=True, key="matrix_files")
+    _absorb_uploads(extra)
+    _sync_papers_text()
+    paper_list = st.text_area("Papers", key="papers_text", height=120)
     if st.button("Build matrix"):
-        urls = [line.strip() for line in paper_list.splitlines() if line.strip()]
-        for item in extra or []:
-            urls.append(save_upload(item, item.name))
+        typed = [line.strip() for line in paper_list.splitlines() if line.strip()]
+        urls, dropped = unique_pdf_urls(typed)
+        if dropped:
+            st.warning("The same paper was listed more than once, so it is only one row: " + ", ".join(dropped))
         if len(urls) < 1:
             st.warning("Add at least one paper.")
         else:

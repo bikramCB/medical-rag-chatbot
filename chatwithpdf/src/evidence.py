@@ -72,14 +72,33 @@ class EvidenceCardModel(BaseModel):
     grade_3_plus_ae: SourcedValue = Field(default_factory=SourcedValue)
     key_limitations: SourcedValue = Field(default_factory=SourcedValue)
 
+_FOLD_TABLE = str.maketrans({
+    "–": "-",
+    "—": "-",
+    "−": "-",
+    "‐": "-",
+    "“": '"',
+    "”": '"',
+    "’": "'",
+    "‘": "'",
+    "\u00a0": " ",
+})
+
+
 def _normalize_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip().lower()
 
 
+def _fold(text: str) -> str:
+    """Collapse whitespace and common PDF characters so a quote can match the chunk."""
+    folded = (text or "").replace("ﬁ", "fi").replace("ﬂ", "fl").replace("...", " ")
+    return _normalize_ws(folded.translate(_FOLD_TABLE))
+
+
 def _numbers_in_text(value: str, source: str) -> bool:
-    compact_source = re.sub(r"\s+", "", source or "")
+    compact_source = re.sub(r"[\s,]", "", _fold(source))
     for number in _NUMBER_RE.findall(value or ""):
-        compact = re.sub(r"\s+", "", number)
+        compact = re.sub(r"[\s,]", "", number)
         if compact and compact not in compact_source:
             return False
     return True
@@ -143,12 +162,24 @@ def render_evidence_context(documents, chars_per_chunk: int = 1200) -> str:
 
 
 def locate_quote(quote: str, documents):
-    norm_quote = _normalize_ws(quote)
+    norm_quote = _fold(quote)
     if not norm_quote:
         return None
-    for index, doc in enumerate(documents):
-        if norm_quote in _normalize_ws(doc.page_content):
+    folded_docs = [_fold(doc.page_content) for doc in documents]
+    for index, text in enumerate(folded_docs):
+        if norm_quote in text:
             return index
+    words = norm_quote.split()
+    if len(words) < 8:
+        return None
+    for size in range(len(words), 7, -1):
+        for start in range(0, len(words) - size + 1):
+            fragment = " ".join(words[start:start + size])
+            if len(fragment) < 40:
+                continue
+            for index, text in enumerate(folded_docs):
+                if fragment in text:
+                    return index
     return None
 
 
@@ -166,7 +197,7 @@ def ground_source(raw, documents):
         return empty_source()
     matched = None
     if isinstance(chunk_id, int) and 0 <= chunk_id < len(documents):
-        if _normalize_ws(quote) in _normalize_ws(documents[chunk_id].page_content):
+        if _fold(quote) in _fold(documents[chunk_id].page_content):
             matched = chunk_id
     if matched is None:
         matched = locate_quote(quote, documents)
@@ -209,7 +240,7 @@ def ground_outcome(raw, documents):
         return None
     matched = None
     if isinstance(chunk_id, int) and 0 <= chunk_id < len(documents):
-        if _normalize_ws(quote) in _normalize_ws(documents[chunk_id].page_content):
+        if _fold(quote) in _fold(documents[chunk_id].page_content):
             matched = chunk_id
     if matched is None:
         matched = locate_quote(quote, documents)
@@ -255,6 +286,16 @@ def ground_evidence_card(raw_card, documents, source_pdf: str, content_hash: str
         if grounded:
             card["outcomes"].append(grounded)
     return card
+
+
+def grounded_field_count(card: dict) -> int:
+    count = 0
+    for name in _FIELD_NAMES:
+        field = (card or {}).get(name) or {}
+        if isinstance(field, dict) and (field.get("value") or "").strip():
+            count += 1
+    count += len((card or {}).get("outcomes") or [])
+    return count
 
 
 def scorecard_path(content_hash: str) -> Path:

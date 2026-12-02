@@ -58,6 +58,53 @@ def test_supplementary_table_followup_targets_the_companion_pdf():
     assert "table s2" in steps[0]["query"].lower()
 
 
+def test_quote_grounding_accepts_pdf_dashes_and_thousands_separators():
+    from evidence import ground_source
+
+    doc = Document(
+        page_content="A total of 1,204 patients – aged 50 to 70 years – received the topical serum.",
+        metadata={"page_number": 3, "chunk_index": 1, "section_category": "Methods"},
+    )
+    grounded = ground_source(
+        {
+            "value": "1204 patients aged 50 to 70 years",
+            "verbatim_quote": "1,204 patients - aged 50 to 70 years - received the topical serum.",
+            "chunk_id": 0,
+        },
+        [doc],
+    )
+    assert grounded["quote_found"] is True
+    assert grounded["value"].startswith("1204")
+    assert grounded["page"] == 3
+
+
+def test_quote_grounding_drops_a_quote_that_is_not_in_the_chunk():
+    from evidence import ground_source
+
+    doc = Document(page_content="The study enrolled adults with photoaged skin.", metadata={"page_number": 1})
+    grounded = ground_source(
+        {"value": "photoaged skin", "verbatim_quote": "this sentence never appears in the paper at all", "chunk_id": 0},
+        [doc],
+    )
+    assert grounded["quote_found"] is False
+    assert grounded["value"] == ""
+
+
+def test_repeated_paper_paths_collapse_to_one_row():
+    from matrix import unique_pdf_urls
+
+    kept, dropped = unique_pdf_urls([
+        "/app/src/uploads/Skin_Anti_ageing.pdf",
+        "  /app/src/uploads/'Skin_Anti_ageing.pdf  ",
+        "/app/src/uploads/Other_trial.pdf",
+    ])
+    assert kept == [
+        "/app/src/uploads/Skin_Anti_ageing.pdf",
+        "/app/src/uploads/Other_trial.pdf",
+    ]
+    assert dropped == ["/app/src/uploads/Skin_Anti_ageing.pdf"]
+
+
 def test_shared_document_lock_releases_for_the_next_caller():
     with shared_document_lock("phase-gap-test", blocking_timeout=2, lease_seconds=30):
         held = True
