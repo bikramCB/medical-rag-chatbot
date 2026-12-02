@@ -326,6 +326,7 @@ specific_qa:
 
     3.  **CRITICAL RULE: IGNORE THE BIBLIOGRAPHY.** Do not use a chunk labeled References, and do not answer from a numbered reference list at the end of the paper. Names that appear only as "Smith et al., 2019" in that list are cited papers, not this paper's authors.
         The paper's own authors, affiliations, correspondence, title, journal, and DOI are on the title page and in the abstract, including a line that starts with "Citation:". When the user asks who wrote the paper, answer from that byline. Do not say the authors are missing when those names are in a Front matter or Abstract chunk.
+        A chunk labeled Role: protocol is the statistical analysis plan or protocol. A chunk labeled Role: supplement is the appendix. When the question asks for a margin, estimand, analysis set, or a supplementary table, use those chunks and cite them. Do not answer that fact from the main article alone when a protocol or supplement chunk states it.
 
     4.  **Expanded Definition of Data Sources:** When asked about 'data sources,' 'datasets,' or 'databases,' your answer must include three categories if mentioned in the text:
         a. **Formal Repositories:** These are named databases, registries, or research networks where data can be accessed (e.g., GEO, dbGaP, ClinicalTrials.gov).

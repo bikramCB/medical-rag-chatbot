@@ -639,6 +639,7 @@ class WeaviateStoreMixin:
         study_id: str = "",
         doc_roles: List[str] | None = None,
         collection_name: str = "",
+        query_vector: List[float] | None = None,
     ) -> List[Document]:
         """
         Hybrid search with reciprocal rank fusion.
@@ -676,12 +677,12 @@ class WeaviateStoreMixin:
         elif len(conditions) > 1:
             search_filter = Filter.all_of(conditions)
 
-        # 1. Generate the Query Vector via API
-        query_embeddings = self._get_embeddings_from_api([query], task_type="RETRIEVAL_QUERY")
-        if not query_embeddings:
-            return []
-
-        query_vector = query_embeddings[0]
+        # One embedding can be reused for the main paper and its companion PDFs.
+        if not query_vector:
+            query_embeddings = self._get_embeddings_from_api([query], task_type="RETRIEVAL_QUERY")
+            if not query_embeddings:
+                return []
+            query_vector = query_embeddings[0]
 
         try:
             # 2. Execute Hybrid Query

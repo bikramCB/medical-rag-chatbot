@@ -475,7 +475,13 @@ with chat_tab:
     if citations:
         st.markdown("**Citations**")
         st.dataframe(
-            [{"Chunk": item.get("chunk"), "Page": (item.get("metadata") or {}).get("page"), "Section": (item.get("metadata") or {}).get("section_category")} for item in citations],
+            [{
+                "Chunk": item.get("chunk"),
+                "Role": (item.get("metadata") or {}).get("doc_role") or "main",
+                "File": (item.get("metadata") or {}).get("bundle_source") or "",
+                "Page": (item.get("metadata") or {}).get("page"),
+                "Section": (item.get("metadata") or {}).get("section_category"),
+            } for item in citations],
             use_container_width=True,
             hide_index=True,
         )
