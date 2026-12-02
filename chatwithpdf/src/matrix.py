@@ -136,6 +136,24 @@ def compare_outcomes(rows) -> dict:
     return {"contradictions": contradictions, "consensus": consensus}
 
 
+def unique_pdf_urls(urls) -> tuple:
+    """Keep the first copy of each paper path. A repeated upload is not a second paper."""
+    kept = []
+    dropped = []
+    seen = set()
+    for url in urls or []:
+        cleaned = (str(url) if url is not None else "").strip().strip("'\"")
+        cleaned = cleaned.replace("/'", "/")
+        if not cleaned:
+            continue
+        if cleaned in seen:
+            dropped.append(cleaned)
+            continue
+        seen.add(cleaned)
+        kept.append(cleaned)
+    return kept, dropped
+
+
 def build_matrix(cards) -> dict:
     rows = matrix_rows(cards)
     compared = compare_outcomes(rows)

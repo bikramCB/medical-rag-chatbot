@@ -42,7 +42,7 @@ for _env_path in (
 load_dotenv()
 
 from chunking import ChunkingMixin
-from evidence import extract_evidence_card, load_cached_card, save_card
+from evidence import extract_evidence_card, grounded_field_count, load_cached_card, save_card
 from multi_hop import merge_unique_documents
 from stats_audit import audit_claim
 from weaviate_store import (
@@ -578,7 +578,10 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                     self._enrich_card(cached, force=False)
                     save_card(self.rag_index_name, cached)
                 self.evidence_card = cached
-                print(f"Loaded cached clinical scorecard for {self.rag_index_name}.")
+                print(
+                    f"Loaded cached clinical scorecard for {self.rag_index_name}: "
+                    f"{grounded_field_count(cached)} grounded fields."
+                )
                 return cached
         if not self.all_documents:
             card = {
@@ -601,7 +604,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         else:
             self._enrich_card(card, force=force)
             save_card(self.rag_index_name, card)
-            print("Saved clinical scorecard.")
+            print(f"Saved clinical scorecard with {grounded_field_count(card)} grounded fields.")
         self.evidence_card = card
         return card
 
