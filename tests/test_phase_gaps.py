@@ -101,6 +101,24 @@ def test_review_scorecard_keeps_the_title_page_when_methods_are_absent():
     assert "narrative for this overview" in rendered
 
 
+def test_sap_question_selects_protocol_and_not_the_appendix():
+    from study_bundle import companion_roles_for_query, pin_role_documents, query_needs_supplement
+
+    question = "In the SAP, what is the non-inferiority margin and how is the main analysis set defined?"
+    assert companion_roles_for_query(question) == {"protocol"}
+    assert query_needs_supplement(question)
+    assert companion_roles_for_query("what was the sample size?") == set()
+    methods = Document(page_content="The analysis set included every randomised adult.", metadata={"page_number": 4})
+    assert companion_roles_for_query("what was the sample size?", [methods]) == set()
+    assert companion_roles_for_query("what does Table S2 in the appendix show?") == {"supplement"}
+
+    main = Document(page_content="The trial randomised 3906 adults.", metadata={"chunk_index": 0, "page_number": 2, "doc_role": "main"})
+    sap = Document(page_content="The non-inferiority margin is 5% and the main analysis set is all randomised participants.", metadata={"chunk_index": 3, "page_number": 8, "doc_role": "protocol", "bundle_source": "SAP_001.pdf"})
+    pinned = pin_role_documents([main], [main, sap], {"protocol"}, slots=2, max_total=4)
+    assert pinned[0] is main
+    assert sap in pinned
+
+
 def test_author_question_pins_the_title_page():
     from evidence import is_paper_metadata_question, opening_documents
     from multi_hop import merge_unique_documents

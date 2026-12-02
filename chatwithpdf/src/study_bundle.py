@@ -6,12 +6,22 @@ from pathlib import Path
 from typing import Iterable
 
 _BUNDLE_DIR = Path(__file__).resolve().parent.parent / "bundles"
-_CROSS_REF_RE = re.compile(
-    r"\b(?:supplementary|supplement|appendix|appendices|table\s*s\d+|fig(?:ure)?\s*s\d+|protocol|sap|statistical analysis plan)\b",
+_SUPPLEMENT_RE = re.compile(
+    r"\b(?:supplement(?:ary|al)?|appendix|appendices|table\s*s\d+|fig(?:ure)?\s*s\d+)\b",
     re.I,
 )
-
-
+_PROTOCOL_RE = re.compile(
+    r"\b(?:sap|statistical analysis plan|estimand|analysis sets?|non-?inferiority|"
+    r"intention[- ]to[- ]treat|per[- ]protocol)\b",
+    re.I,
+)
+# Only an explicit pointer in the article should open a companion search.
+# A methods sentence that merely says "analysis set" must not.
+_POINTER_RE = re.compile(
+    r"\b(?:supplement(?:ary)?(?:\s+appendix)?|appendix|statistical analysis plan|\bsap\b)\b"
+    r"|\b(?:table|fig(?:ure)?)\s*s\d+",
+    re.I,
+)
 def compute_study_id(files: Iterable[dict]) -> str:
     """Deterministic bundle ID from ordered (role, path/hash) entries."""
     normalized = []
@@ -84,12 +94,65 @@ def tag_documents_for_study(documents, study_id: str, doc_role: str = "main", so
     return documents
 
 
+def companion_roles_for_query(query: str, context_docs=None) -> set:
+    """Which companion PDFs this question needs.
+
+    An ordinary main-paper question returns an empty set, so retrieval does not
+    search the appendix or the SAP. SAP, estimand, and analysis-set wording
+    selects the protocol. Appendix and Table S wording selects the supplement.
+    """
+    roles = set()
+    text = query or ""
+    if _PROTOCOL_RE.search(text):
+        roles.add("protocol")
+    if _SUPPLEMENT_RE.search(text):
+        roles.add("supplement")
+    if roles or not context_docs:
+        return roles
+    blob = "\n".join((getattr(doc, "page_content", "") or "")[:400] for doc in list(context_docs)[:8])
+    if not _POINTER_RE.search(blob):
+        return roles
+    if re.search(r"\b(?:sap|statistical analysis plan)\b", blob, re.I):
+        roles.add("protocol")
+    if _SUPPLEMENT_RE.search(blob):
+        roles.add("supplement")
+    return roles
+
+
 def query_needs_supplement(query: str, context_docs=None) -> bool:
-    """Return True when the user question or retrieved main-text chunks point to supplements/appendices."""
-    if _CROSS_REF_RE.search(query or ""):
-        return True
-    for doc in context_docs or []:
-        text = getattr(doc, "page_content", "") or ""
-        if _CROSS_REF_RE.search(text):
-            return True
-    return False
+    """Return True when the question or the retrieved main text points at a companion PDF."""
+    return bool(companion_roles_for_query(query, context_docs))
+
+
+def pin_role_documents(selected, pool, roles, slots: int = 2, max_total: int = 12):
+    """Keep a few companion chunks after the cross-encoder shortlist.
+
+    The slots are appended. They do not replace the main-paper hits, so a
+    question about the article itself stays ranked as before.
+    """
+    chosen = list(selected or [])
+    seen = set()
+    for doc in chosen:
+        meta = getattr(doc, "metadata", None) or {}
+        seen.add((meta.get("chunk_index"), meta.get("page_number"), (getattr(doc, "page_content", "") or "")[:120], meta.get("doc_role")))
+    for role in sorted(roles or []):
+        already = 0
+        for doc in chosen:
+            if ((getattr(doc, "metadata", None) or {}).get("doc_role") or "main") == role:
+                already += 1
+        need = slots - already
+        if need <= 0:
+            continue
+        for doc in pool or []:
+            if need <= 0 or len(chosen) >= max_total:
+                break
+            meta = getattr(doc, "metadata", None) or {}
+            if (meta.get("doc_role") or "") != role:
+                continue
+            key = (meta.get("chunk_index"), meta.get("page_number"), (getattr(doc, "page_content", "") or "")[:120], meta.get("doc_role"))
+            if key in seen:
+                continue
+            chosen.append(doc)
+            seen.add(key)
+            need -= 1
+    return chosen

@@ -202,6 +202,9 @@ def apply_citations(answer, context_docs):
                         label = f"p. {page_num}"
                         if section and section != "Front matter":
                             label = f"{section}, {label}"
+                        role = doc.metadata.get("doc_role") or ""
+                        if role in {"supplement", "protocol"}:
+                            label = f"{role}, {label}"
                         page_citations.add(label)
             else:
                 # Handle comma-separated lists like "CHUNK_1, CHUNK_2"
@@ -215,6 +218,9 @@ def apply_citations(answer, context_docs):
                         label = f"p. {page_num}"
                         if section and section != "Front matter":
                             label = f"{section}, {label}"
+                        role = doc.metadata.get("doc_role") or ""
+                        if role in {"supplement", "protocol"}:
+                            label = f"{role}, {label}"
                         page_citations.add(label)
                     
             unique_pages = sorted(list(page_citations))
@@ -241,6 +247,8 @@ def apply_citations(answer, context_docs):
                 "chunk_id": chunk_id,
                 "page": page,
                 "section_category": doc.metadata.get("section_category", "Front matter"),
+                "doc_role": doc.metadata.get("doc_role") or "main",
+                "bundle_source": doc.metadata.get("bundle_source") or "",
             }
             box = {}
             for key in ("x0", "y0", "x1", "y1"):
@@ -279,8 +287,11 @@ def format_labeled_chunks(documents) -> str:
     for index, doc in enumerate(documents):
         section = doc.metadata.get("section_category", "Front matter")
         page = doc.metadata.get("page_number", "N/A")
+        role = doc.metadata.get("doc_role") or "main"
+        source_name = doc.metadata.get("bundle_source") or ""
+        file_line = f"File: {source_name}\n" if source_name else ""
         parts.append(
-            f"### Chunk ID: CHUNK_{index}\nSection: {section}\nPage: {page}\n```text\n{doc.page_content}\n```"
+            f"### Chunk ID: CHUNK_{index}\nRole: {role}\n{file_line}Section: {section}\nPage: {page}\n```text\n{doc.page_content}\n```"
         )
     return "\n\n".join(parts)
 
@@ -745,6 +756,17 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         effective_raw = (raw_query or search_query or "").strip()
         bundle = self._study_bundle()
         study_id = (getattr(self, "study_id", "") or bundle.get("study_id") or "").strip()
+        self._companion_roles = set()
+
+        # Embed once. Companion searches reuse this vector, so a SAP lookup does not
+        # pay for a second Vertex call.
+        query_vector = None
+        try:
+            vectors = self._get_embeddings_from_api([search_query], task_type="RETRIEVAL_QUERY")
+            if vectors:
+                query_vector = vectors[0]
+        except Exception as exc:
+            print(f"WARNING: Query embedding will be retried inside search ({exc}).")
 
         # The current collection is already this PDF. A study_id filter would drop chunks
         # indexed before the bundle tag was written.
@@ -752,38 +774,49 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             search_query,
             k=k,
             exclude_references=True,
+            query_vector=query_vector,
         )
 
         try:
-            from study_bundle import query_needs_supplement
-            if study_id and query_needs_supplement(effective_raw, docs):
-                supp_docs = self._perform_hybrid_search(
-                    search_query,
-                    k=max(6, k // 2),
-                    exclude_references=True,
-                    study_id=study_id,
-                    doc_roles=["supplement", "protocol"],
-                )
-                docs = merge_unique_documents(docs, supp_docs, max_total=k + 8)
-                for member in bundle.get("members") or []:
-                    role = (member.get("doc_role") or "").strip().lower()
-                    pdf_path = (member.get("pdf_url") or "").strip()
-                    if role not in {"supplement", "protocol"} or not pdf_path or not os.path.isfile(pdf_path):
-                        continue
-                    if os.path.normcase(os.path.abspath(pdf_path)) == os.path.normcase(os.path.abspath(self.pdf_url)):
-                        continue
+            from study_bundle import companion_roles_for_query
+            wanted = companion_roles_for_query(effective_raw, docs)
+            attached = {}
+            for member in bundle.get("members") or []:
+                role = (member.get("doc_role") or "").strip().lower()
+                pdf_path = (member.get("pdf_url") or "").strip()
+                if role not in {"supplement", "protocol"} or not pdf_path or not os.path.isfile(pdf_path):
+                    continue
+                if os.path.normcase(os.path.abspath(pdf_path)) == os.path.normcase(os.path.abspath(self.pdf_url or "")):
+                    continue
+                attached.setdefault(role, pdf_path)
+            missing = wanted - set(attached)
+            if missing:
+                print(f"Query points at {sorted(missing)}, and this bundle has no such PDF.")
+            roles = wanted & set(attached)
+            self._companion_roles = set(roles)
+            # Four chunks per role. Enough to hold a definition, not enough to crowd out the article.
+            for role in sorted(roles):
+                pdf_path = attached[role]
+                try:
                     extra = self._perform_hybrid_search(
                         search_query,
-                        k=max(6, k // 2),
+                        k=4,
                         exclude_references=True,
                         collection_name=self._weaviate_class_for_pdf(pdf_path),
+                        query_vector=query_vector,
                     )
-                    for doc in extra:
-                        doc.metadata["doc_role"] = role
-                        doc.metadata["study_id"] = study_id
-                    docs = merge_unique_documents(docs, extra, max_total=k + 8)
+                except Exception as exc:
+                    print(f"WARNING: {role} search skipped ({exc}).")
+                    continue
+                label = os.path.basename(pdf_path)
+                for doc in extra:
+                    doc.metadata["doc_role"] = role
+                    doc.metadata["study_id"] = study_id
+                    doc.metadata["bundle_source"] = label
+                print(f"Companion {role} ({label}): {len(extra)} chunks.")
+                docs = merge_unique_documents(docs, extra, max_total=k + 8)
         except Exception as exc:
-            print(f"WARNING: Supplement hop skipped ({exc}).")
+            print(f"WARNING: Companion retrieval skipped ({exc}).")
 
         hops_used = 0
         try:
@@ -801,7 +834,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                         k=max(6, k // 2),
                         exclude_references=True,
                     )
-                    if step.get("scope") == "companion" and study_id:
+                    if step.get("scope") == "companion" and study_id and not getattr(self, "_companion_roles", None):
                         for member in bundle.get("members") or []:
                             role = (member.get("doc_role") or "").strip().lower()
                             pdf_path = (member.get("pdf_url") or "").strip()
@@ -849,13 +882,27 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             max_hops=max_hops,
         )
         kept = rerank_documents(standalone_question, docs, top_n=top_k, device=self.device)
+        roles = getattr(self, "_companion_roles", set()) or set()
+        if roles and not is_paper_metadata_question(standalone_question):
+            from study_bundle import pin_role_documents
+            kept = pin_role_documents(
+                kept,
+                docs,
+                roles,
+                slots=2,
+                max_total=top_k + (2 * len(roles)),
+            )
         if is_paper_metadata_question(standalone_question):
             kept = merge_unique_documents(
                 opening_documents(self.all_documents),
                 kept,
                 max_total=top_k + 6,
             )
-        print(f"Two-stage retrieval kept {len(kept)} of {len(docs)} candidates.")
+        role_counts = {}
+        for doc in kept:
+            role = (getattr(doc, "metadata", None) or {}).get("doc_role") or "main"
+            role_counts[role] = role_counts.get(role, 0) + 1
+        print(f"Two-stage retrieval kept {len(kept)} of {len(docs)} candidates. Roles: {role_counts}")
         return kept
 
     def _summarize_table(self, table_text: str) -> str:
