@@ -1,5 +1,6 @@
 from flask import Flask, Response, request, jsonify
 from pdf_chatbot_api_format import PaperChatBot, generate_details_for_chatbot, EmbeddingGenerationError, get_prompt
+from observability import save_feedback, schedule_judge, update_trace
 from highlight_pdf import paint_citation_boxes
 from matrix import build_matrix, unique_pdf_urls
 from pathlib import Path
@@ -211,8 +212,17 @@ def chat_endpoint():
             _store_session(pdf_url, session_id, record, history, query, result.get("answer") or "")
             result["doc_id"] = record.get("doc_id") or ""
             result["study_id"] = record.get("study_id") or ""
+            if result.get("trace_id"):
+                try:
+                    update_trace(
+                        result["trace_id"],
+                        doc_id=result["doc_id"],
+                        study_id=result["study_id"],
+                    )
+                except Exception:
+                    logger.exception("The chat trace could not be updated with the document id.")
         return jsonify(result)
-    
+
     except EmbeddingGenerationError as e:
         logger.error(f"Failed to create chatbot for {pdf_url} due to embedding generation error: {e}")
         return jsonify({"error": "We apologize, but we were unable to process your document at this time. This may be due to a temporary issue. Please try uploading the document again."}), 503
@@ -220,6 +230,25 @@ def chat_endpoint():
     except Exception as e:
         logger.exception(f"An error occurred while processing request for {pdf_url}")
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/feedback", methods=["POST"])
+def feedback_endpoint():
+    """Store a thumbs vote on the trace for one answer. A down vote starts scoring."""
+    data = request.get_json(silent=True) or {}
+    trace_id = (data.get("trace_id") or "").strip()
+    vote = (data.get("vote") or "").strip().lower()
+    if not trace_id or vote not in {"up", "down"}:
+        return jsonify({"error": "trace_id and vote (up or down) are required"}), 400
+    try:
+        save_feedback(trace_id, vote, data.get("comment") or "")
+    except FileNotFoundError:
+        return jsonify({"error": "Unknown trace_id"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if vote == "down":
+        schedule_judge(trace_id, "thumbs_down")
+    return jsonify({"trace_id": trace_id, "vote": vote})
 
 def _read_pdf_bytes(pdf_url: str) -> bytes:
     if os.path.isfile(pdf_url):

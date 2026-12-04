@@ -21,10 +21,12 @@ jobs:
           docker run -d --name rag-app --restart unless-stopped \
             -p 8501:8501 \
             --env-file /home/bikimj03/medical-rag-chatbot/src/.env \
+            -e TRACE_DIR=/data/traces \
             -v rag-uploads:/app/src/uploads \
             -v rag-scorecards:/app/scorecards \
             -v rag-bundles:/app/bundles \
             -v rag-state:/app/state_store \
+            -v rag-traces:/data/traces \
             rag-app:latest
           # Flask imports torch and Docling before it binds port 5000.
           ready=0
