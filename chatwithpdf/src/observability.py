@@ -69,6 +69,7 @@ class TraceSession:
         self.id = uuid.uuid4().hex
         self.started = time.perf_counter()
         self.query = query or ""
+        self.session_id = ""
         self.pdf_url = ""
         self.doc_id = ""
         self.study_id = ""
@@ -99,6 +100,7 @@ class TraceSession:
     def to_dict(self) -> dict:
         return {
             "trace_id": self.id,
+            "session_id": self.session_id,
             "pdf_url": self.pdf_url,
             "doc_id": self.doc_id,
             "study_id": self.study_id,
@@ -116,6 +118,9 @@ class TraceSession:
             "context": self.context,
             "context_omitted": self.context_omitted,
             "stages_ms": self.stages,
+            "spans": [{"name": name, "latency_ms": ms} for name, ms in self.stages.items()],
+            "retrieval_quality": retrieval_quality(self.retrieved, self.top_rerank_score),
+            "cost_usd": estimate_cost(self.prompt_tokens, self.completion_tokens),
             "wall_ms": round((time.perf_counter() - self.started) * 1000, 1),
             "events": self.events[:20],
             "prompt_tokens": self.prompt_tokens,
@@ -259,6 +264,117 @@ def snapshot_chunks(documents) -> tuple[list[dict], int]:
     return rows, max(0, len(docs) - _MAX_CHUNKS)
 
 
+def retrieval_quality(rows, top_score) -> dict:
+    """Chunk quality that does not call a model: rank, page, score, and a short preview."""
+    scores = [row.get("rerank_score") for row in rows or [] if isinstance(row.get("rerank_score"), (int, float))]
+    previews = []
+    for row in list(rows or [])[:5]:
+        previews.append({
+            "rank": row.get("rank"),
+            "page": row.get("page"),
+            "section": row.get("section") or "",
+            "doc_role": row.get("doc_role") or "main",
+            "rerank_score": row.get("rerank_score"),
+            "preview": (row.get("text") or "")[:240],
+        })
+    return {
+        "chunks_kept": len(list(rows or [])),
+        "top_rerank_score": top_score,
+        "lowest_rerank_score": min(scores) if scores else None,
+        "previews": previews,
+    }
+
+
+def estimate_cost(prompt_tokens, completion_tokens):
+    """Dollar cost from Vertex list rates. Unset rates leave the cost blank."""
+    try:
+        input_rate = float(os.getenv("VERTEX_INPUT_USD_PER_MILLION") or "")
+        output_rate = float(os.getenv("VERTEX_OUTPUT_USD_PER_MILLION") or "")
+    except ValueError:
+        return None
+    prompt = int(prompt_tokens or 0)
+    completion = int(completion_tokens or 0)
+    return round((prompt / 1_000_000) * input_rate + (completion / 1_000_000) * output_rate, 6)
+
+
+def record_index(pdf_url: str, elapsed_ms: float, chunk_count: int):
+    """One record for opening or indexing a PDF. Later session reports attach it."""
+    pdf_url = (pdf_url or "").strip()
+    if not pdf_url:
+        return
+    payload = {
+        "pdf_url": pdf_url,
+        "latency_ms": round(float(elapsed_ms), 1),
+        "chunk_count": int(chunk_count or 0),
+        "at": time.time(),
+    }
+    path = trace_dir() / "indexes" / f"{_pdf_key(pdf_url)}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write(path, payload)
+
+
+def load_index(pdf_url: str):
+    path = trace_dir() / "indexes" / f"{_pdf_key(pdf_url)}.json"
+    if not path.is_file():
+        return None
+    return _read(path)
+
+
+def summarize_session(session_id: str) -> dict:
+    """Roll one PDF conversation up from its question traces."""
+    session_id = _check_id(session_id)
+    index = _read(trace_dir() / "sessions" / f"{session_id}.json")
+    if not index:
+        raise FileNotFoundError(session_id)
+    turns = []
+    for trace_id in index.get("trace_ids") or []:
+        try:
+            turns.append(load_trace(trace_id))
+        except (FileNotFoundError, ValueError):
+            continue
+    prompt = sum(int(item.get("prompt_tokens") or 0) for item in turns)
+    completion = sum(int(item.get("completion_tokens") or 0) for item in turns)
+    votes = {"up": 0, "down": 0}
+    score_lists = {}
+    details = []
+    for item in turns:
+        vote = ((item.get("feedback") or {}) or {}).get("vote")
+        if vote in votes:
+            votes[vote] += 1
+        scores = ((item.get("judge") or {}) or {}).get("scores") or {}
+        for name, value in scores.items():
+            if isinstance(value, (int, float)):
+                score_lists.setdefault(name, []).append(float(value))
+        details.append({
+            "trace_id": item.get("trace_id"),
+            "query": item.get("query"),
+            "route": item.get("route"),
+            "wall_ms": item.get("wall_ms"),
+            "spans": item.get("spans") or [],
+            "prompt_tokens": item.get("prompt_tokens"),
+            "completion_tokens": item.get("completion_tokens"),
+            "cost_usd": item.get("cost_usd"),
+            "vote": vote,
+            "scores": scores,
+            "retrieval_quality": item.get("retrieval_quality"),
+            "top_rerank_score": item.get("top_rerank_score"),
+        })
+    pdf_url = index.get("pdf_url") or (turns[0].get("pdf_url") if turns else "")
+    return {
+        "session_id": session_id,
+        "pdf_url": pdf_url,
+        "turns": len(details),
+        "wall_ms": round(sum(float(item.get("wall_ms") or 0) for item in turns), 1),
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "cost_usd": estimate_cost(prompt, completion),
+        "votes": votes,
+        "mean_scores": {name: round(sum(values) / len(values), 4) for name, values in score_lists.items()},
+        "index": load_index(pdf_url) if pdf_url else None,
+        "questions": details,
+    }
+
+
 def save_trace(session: TraceSession) -> dict:
     payload = session.to_dict()
     try:
@@ -274,7 +390,10 @@ def save_trace(session: TraceSession) -> dict:
                     payload["study_id"] = existing["study_id"]
                 if existing.get("reference_answer"):
                     payload["reference_answer"] = existing["reference_answer"]
+                if existing.get("session_id") and not payload.get("session_id"):
+                    payload["session_id"] = existing["session_id"]
             _write(path, payload)
+            _link_session(payload)
     except Exception as exc:
         print(f"WARNING: trace {session.id} was not saved ({exc}).")
     return payload
@@ -289,6 +408,7 @@ def update_trace(trace_id: str, **fields) -> dict:
             raise FileNotFoundError(trace_id)
         payload.update(fields)
         _write(path, payload)
+        _link_session(payload)
         return payload
 
 
@@ -370,6 +490,28 @@ def _check_id(trace_id: str) -> str:
 
 def _path_for(trace_id: str) -> Path:
     return trace_dir() / f"{trace_id}.json"
+
+
+def _pdf_key(pdf_url: str) -> str:
+    import hashlib
+    return hashlib.sha256(pdf_url.encode("utf-8")).hexdigest()[:16]
+
+
+def _link_session(payload: dict):
+    session_id = (payload.get("session_id") or "").strip().lower()
+    trace_id = (payload.get("trace_id") or "").strip().lower()
+    if not _ID_RE.fullmatch(session_id) or not _ID_RE.fullmatch(trace_id):
+        return
+    path = trace_dir() / "sessions" / f"{session_id}.json"
+    with _lock(f"session{session_id}"):
+        current_index = _read(path) or {"session_id": session_id, "pdf_url": "", "trace_ids": []}
+        if payload.get("pdf_url"):
+            current_index["pdf_url"] = payload["pdf_url"]
+        ids = list(current_index.get("trace_ids") or [])
+        if trace_id not in ids:
+            ids.append(trace_id)
+        current_index["trace_ids"] = ids
+        _write(path, current_index)
 
 
 def _lock(trace_id: str):

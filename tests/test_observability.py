@@ -11,14 +11,17 @@ import observability
 from observability import (
     TraceSession,
     begin_trace,
+    estimate_cost,
     live_judge_reason,
     metric_names,
     record_answer,
+    record_index,
     save_feedback,
     save_trace,
     schedule_judge,
     snapshot_chunks,
     stage,
+    summarize_session,
     update_trace,
 )
 
@@ -100,6 +103,39 @@ def test_save_keeps_an_existing_vote(tmp_path, monkeypatch):
     kept = json.loads((tmp_path / f"{session.id}.json").read_text(encoding="utf-8"))
     assert kept["feedback"]["vote"] == "up"
     assert kept["answer"] == "rewritten on a second save"
+
+
+def test_session_rolls_up_latency_cost_and_chunk_previews(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_DIR", str(tmp_path))
+    monkeypatch.setenv("VERTEX_INPUT_USD_PER_MILLION", "0.15")
+    monkeypatch.setenv("VERTEX_OUTPUT_USD_PER_MILLION", "0.60")
+    session_id = "ab" * 16
+    record_index("/papers/one.pdf", 1500, 40)
+    with begin_trace("Who are the authors?") as trace:
+        trace.session_id = session_id
+        trace.pdf_url = "/papers/one.pdf"
+        trace.prompt_tokens = 1000
+        trace.completion_tokens = 50
+        trace.retrieved = [{
+            "rank": 0,
+            "page": 1,
+            "section": "Front matter",
+            "doc_role": "main",
+            "rerank_score": 12.0,
+            "text": "A Gopalan and K G Volpp wrote the paper.",
+        }]
+        trace.top_rerank_score = 12.0
+        record_answer("A Gopalan.")
+        save_trace(trace)
+        save_feedback(trace.id, "up")
+    report = summarize_session(session_id)
+    assert report["turns"] == 1
+    assert report["prompt_tokens"] == 1000
+    assert report["votes"]["up"] == 1
+    assert report["cost_usd"] == estimate_cost(1000, 50)
+    assert report["questions"][0]["retrieval_quality"]["previews"][0]["page"] == 1
+    assert report["index"]["chunk_count"] == 40
+    assert estimate_cost(1_000_000, 0) == 0.15
 
 
 def test_missing_ragas_marks_the_trace_skipped(tmp_path, monkeypatch):

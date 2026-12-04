@@ -1387,13 +1387,14 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         ])
         return response.content, docs
 
-    def chat(self, query: str, history: list = None):
+    def chat(self, query: str, history: list = None, session_id: str = ""):
         """Pick a prompt from prompts.yml and answer with that task."""
         self.last_interaction_time = time.time()
         from observability import begin_trace, live_judge_reason, record_answer, save_trace, schedule_judge
 
         with begin_trace(query) as trace:
             trace.pdf_url = getattr(self, "pdf_url", "") or ""
+            trace.session_id = (session_id or "").strip().lower()
             judge_reason = ""
             try:
                 payload = self._chat_guarded(query, history, trace)
