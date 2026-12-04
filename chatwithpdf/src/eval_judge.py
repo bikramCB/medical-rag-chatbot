@@ -9,6 +9,7 @@ Ragas is imported inside the scoring call. The chat server still starts when
 the package is not installed; the trace is marked skipped.
 """
 import math
+import re
 
 from observability import load_trace, metric_names, update_trace
 
@@ -65,6 +66,12 @@ def _score_record(record: dict, names: list[str], reference: str, reason: str) -
         chosen = ranking_sample if name.startswith("context_") else sample
         value = metric.single_turn_score(chosen)
         scores[name] = _finite(value)
+    if (
+        "context_relevance" in names
+        and scores.get("context_relevance") is None
+        and record.get("used_retrieval")
+    ):
+        scores["context_relevance"] = _fallback_context_relevance(record)
     return scores
 
 
@@ -126,6 +133,28 @@ def _reference_free_context_metric(judge):
             "Use the version in requirements-eval.txt."
         ) from exc
     return LLMContextPrecisionWithoutReference(llm=judge)
+
+
+def _fallback_context_relevance(record: dict):
+    """Score retrieved chunks with the same Vertex model when Ragas has no such metric."""
+    contexts = _contexts_for(record, ranking=True)[:5]
+    if not contexts:
+        return None
+    question = record.get("rewritten") or record.get("query") or ""
+    numbered = "\n\n".join(f"[{index}] {text[:1200]}" for index, text in enumerate(contexts))
+    from langchain.schema import HumanMessage
+    llm = _judge_llm()
+    prompt = (
+        "You grade retrieval. Reply with one decimal from 0 to 1 and no other text. "
+        "1 means the chunks contain what the question asks. 0 means they do not.\n\n"
+        f"Question: {question}\n\nChunks:\n{numbered}"
+    )
+    response = llm.invoke([HumanMessage(content=prompt)])
+    text = getattr(response, "content", "") or str(response)
+    match = re.search(r"\d(?:\.\d+)?", text)
+    if not match:
+        return None
+    return _finite(min(1.0, float(match.group(0))))
 
 
 def _judge_llm():

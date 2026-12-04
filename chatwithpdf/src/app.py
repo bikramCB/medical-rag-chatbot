@@ -1,11 +1,12 @@
 from flask import Flask, Response, request, jsonify
 from pdf_chatbot_api_format import PaperChatBot, generate_details_for_chatbot, EmbeddingGenerationError, get_prompt
-from observability import save_feedback, schedule_judge, update_trace
+from observability import record_index, save_feedback, schedule_judge, summarize_session, update_trace
 from highlight_pdf import paint_citation_boxes
 from matrix import build_matrix, unique_pdf_urls
 from pathlib import Path
 from stateless_synthesis import shared_document_lock, state_get, state_set, stateless_mode
 import os
+import time
 import logging
 import concurrent.futures
 import threading
@@ -135,7 +136,9 @@ def _load_bot(pdf_url: str, force: bool = False):
         chatbot = None
     if chatbot is None:
         logger.info("Creating chatbot for %s", pdf_url)
+        opened = time.perf_counter()
         chatbot = PaperChatBot(pdf_url=pdf_url)
+        record_index(pdf_url, (time.perf_counter() - opened) * 1000, len(chatbot.all_documents or []))
         if not chatbot.all_documents:
             raise RuntimeError(_startup_error(chatbot, pdf_url))
         chatbot_cache[normalized] = chatbot
@@ -208,7 +211,7 @@ def chat_endpoint():
         with _document_bot(pdf_url) as (chatbot, _docs, record):
             record = _apply_requested_study(chatbot, record, pdf_url, requested_study)
             history = _session_history(pdf_url, session_id, request_history)
-            result = chatbot.chat(query, history)
+            result = chatbot.chat(query, history, session_id=session_id)
             _store_session(pdf_url, session_id, record, history, query, result.get("answer") or "")
             result["doc_id"] = record.get("doc_id") or ""
             result["study_id"] = record.get("study_id") or ""
@@ -249,6 +252,17 @@ def feedback_endpoint():
     if vote == "down":
         schedule_judge(trace_id, "thumbs_down")
     return jsonify({"trace_id": trace_id, "vote": vote})
+
+
+@app.route("/sessions/<session_id>", methods=["GET"])
+def session_endpoint(session_id):
+    """One PDF conversation: latency, tokens, cost, votes, scores, and retrieved chunks."""
+    try:
+        return jsonify(summarize_session(session_id))
+    except FileNotFoundError:
+        return jsonify({"error": "Unknown session_id"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
 def _read_pdf_bytes(pdf_url: str) -> bytes:
     if os.path.isfile(pdf_url):

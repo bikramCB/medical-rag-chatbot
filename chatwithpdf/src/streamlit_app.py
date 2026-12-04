@@ -7,6 +7,7 @@ Then:
 """
 import hashlib
 import os
+import uuid
 from pathlib import Path
 
 import requests
@@ -436,12 +437,23 @@ with matrix_tab:
     if st.session_state.get("matrix"):
         show_matrix(st.session_state["matrix"])
 
+def chat_session_id() -> str:
+    """One id for every question asked about the PDF loaded in this browser tab."""
+    pdf_url = st.session_state.get("pdf_url") or ""
+    key = f"chat_session:{pdf_url}"
+    if key not in st.session_state:
+        st.session_state[key] = uuid.uuid4().hex
+    return st.session_state[key]
+
+
 def send_feedback(trace_id: str, vote: str):
     post_json("/feedback", {"trace_id": trace_id, "vote": vote}, timeout=30)
     st.session_state.setdefault("feedback", {})[trace_id] = vote
 
 
 with chat_tab:
+    if st.session_state.get("pdf_url"):
+        st.caption(f"Session {chat_session_id()}")
     if "history" not in st.session_state:
         st.session_state["history"] = []
     votes = st.session_state.setdefault("feedback", {})
@@ -484,7 +496,12 @@ with chat_tab:
                     prior.append({"human": messages[index]["content"], "ai": messages[index + 1]["content"]})
             with st.spinner("Answering from the indexed paper."):
                 try:
-                    payload = {"pdf_url": pdf_url, "query": question, "history": prior}
+                    payload = {
+                        "pdf_url": pdf_url,
+                        "query": question,
+                        "history": prior,
+                        "session_id": chat_session_id(),
+                    }
                     study_id = ((st.session_state.get("study_bundle") or {}).get("study_id") or "").strip()
                     if not study_id:
                         study_id = ((st.session_state.get("card") or {}).get("study_id") or "").strip()
