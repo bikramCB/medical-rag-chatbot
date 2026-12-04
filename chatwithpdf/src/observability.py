@@ -49,13 +49,18 @@ def live_judge_reason(quote_checks, input_refused: bool) -> str:
     return ""
 
 
-def metric_names(used_retrieval: bool, has_reference: bool) -> list[str]:
+def metric_names(used_retrieval: bool, has_reference: bool, reason: str = "") -> list[str]:
     """Which Ragas scores apply to this trace.
 
-    Context precision and recall need a written reference, so they stay on
-    the offline golden set. Summary routes skip ranking scores because those
-    answers are not built from the reranked list.
+    A normal search answer gets context relevance in the background. That score
+    asks whether the retrieved chunks contain what the question needs. The
+    rerank score on each chunk is separate and is not this judge.
+
+    Faithfulness and answer relevancy run for a thumbs-down or a missing number.
+    Context precision and recall need a written reference, so they stay offline.
     """
+    if reason == "retrieval":
+        return ["context_relevance"] if used_retrieval else []
     names = ["faithfulness", "answer_relevancy"]
     if used_retrieval:
         names.append("context_relevance")
@@ -120,7 +125,7 @@ class TraceSession:
             "stages_ms": self.stages,
             "spans": [{"name": name, "latency_ms": ms} for name, ms in self.stages.items()],
             "retrieval_quality": retrieval_quality(self.retrieved, self.top_rerank_score),
-            "cost_usd": estimate_cost(self.prompt_tokens, self.completion_tokens),
+            **price_fields(self.prompt_tokens, self.completion_tokens),
             "wall_ms": round((time.perf_counter() - self.started) * 1000, 1),
             "events": self.events[:20],
             "prompt_tokens": self.prompt_tokens,
@@ -285,16 +290,45 @@ def retrieval_quality(rows, top_score) -> dict:
     }
 
 
-def estimate_cost(prompt_tokens, completion_tokens):
-    """Dollar cost from Vertex list rates. Unset rates leave the cost blank."""
+def gemini_token_rates() -> tuple[float, float, str]:
+    """Vertex list price for the chat model, in USD per 1,000,000 tokens.
+
+    Gemini 3.5 Flash on the global endpoint is $1.50 input and $9.00 output.
+    A non-global region is $1.65 and $9.90. Env values replace the list price.
+    """
+    model = (os.getenv("VERTEX_CHAT_MODEL") or os.getenv("VERTEX_VISION_MODEL") or "gemini-3.5-flash").strip()
+    location = (os.getenv("VERTEX_CHAT_LOCATION") or os.getenv("VERTEX_VISION_LOCATION") or "global").strip()
     try:
-        input_rate = float(os.getenv("VERTEX_INPUT_USD_PER_MILLION") or "")
-        output_rate = float(os.getenv("VERTEX_OUTPUT_USD_PER_MILLION") or "")
+        if os.getenv("VERTEX_INPUT_USD_PER_MILLION") and os.getenv("VERTEX_OUTPUT_USD_PER_MILLION"):
+            return (
+                float(os.getenv("VERTEX_INPUT_USD_PER_MILLION")),
+                float(os.getenv("VERTEX_OUTPUT_USD_PER_MILLION")),
+                model,
+            )
     except ValueError:
-        return None
+        pass
+    non_global = location.lower() != "global"
+    if "flash-lite" in model.lower():
+        return (0.33, 2.75, model) if non_global else (0.30, 2.50, model)
+    return (1.65, 9.90, model) if non_global else (1.50, 9.00, model)
+
+
+def estimate_cost(prompt_tokens, completion_tokens):
+    """Dollar cost of the Gemini tokens already counted on the trace."""
+    input_rate, output_rate, _model = gemini_token_rates()
     prompt = int(prompt_tokens or 0)
     completion = int(completion_tokens or 0)
     return round((prompt / 1_000_000) * input_rate + (completion / 1_000_000) * output_rate, 6)
+
+
+def price_fields(prompt_tokens, completion_tokens) -> dict:
+    input_rate, output_rate, model = gemini_token_rates()
+    return {
+        "cost_model": model,
+        "input_usd_per_million": input_rate,
+        "output_usd_per_million": output_rate,
+        "cost_usd": estimate_cost(prompt_tokens, completion_tokens),
+    }
 
 
 def record_index(pdf_url: str, elapsed_ms: float, chunk_count: int):
@@ -394,6 +428,7 @@ def save_trace(session: TraceSession) -> dict:
                     payload["session_id"] = existing["session_id"]
             _write(path, payload)
             _link_session(payload)
+            _mirror_turn(payload)
     except Exception as exc:
         print(f"WARNING: trace {session.id} was not saved ({exc}).")
     return payload
@@ -407,8 +442,11 @@ def update_trace(trace_id: str, **fields) -> dict:
         if payload is None:
             raise FileNotFoundError(trace_id)
         payload.update(fields)
+        if "prompt_tokens" in fields or "completion_tokens" in fields:
+            payload.update(price_fields(payload.get("prompt_tokens"), payload.get("completion_tokens")))
         _write(path, payload)
         _link_session(payload)
+        _mirror_turn(payload)
         return payload
 
 
@@ -490,6 +528,14 @@ def _check_id(trace_id: str) -> str:
 
 def _path_for(trace_id: str) -> Path:
     return trace_dir() / f"{trace_id}.json"
+
+
+def _mirror_turn(payload: dict):
+    try:
+        from trace_db import upsert_turn
+        upsert_turn(payload)
+    except Exception as exc:
+        print(f"WARNING: trace {payload.get('trace_id')} was not copied to Postgres ({exc}).")
 
 
 def _pdf_key(pdf_url: str) -> str:

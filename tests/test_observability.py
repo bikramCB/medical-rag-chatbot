@@ -43,6 +43,8 @@ def test_metric_split_matches_the_live_and_offline_plan():
         "context_recall",
     ]
     assert "context_recall" not in metric_names(True, False)
+    assert metric_names(True, False, "retrieval") == ["context_relevance"]
+    assert metric_names(False, False, "retrieval") == []
 
 
 def test_missing_number_is_the_only_live_judge_trigger(monkeypatch):
@@ -136,6 +138,14 @@ def test_session_rolls_up_latency_cost_and_chunk_previews(tmp_path, monkeypatch)
     assert report["questions"][0]["retrieval_quality"]["previews"][0]["page"] == 1
     assert report["index"]["chunk_count"] == 40
     assert estimate_cost(1_000_000, 0) == 0.15
+
+
+def test_gemini_35_flash_uses_the_vertex_list_price(monkeypatch):
+    monkeypatch.delenv("VERTEX_INPUT_USD_PER_MILLION", raising=False)
+    monkeypatch.delenv("VERTEX_OUTPUT_USD_PER_MILLION", raising=False)
+    monkeypatch.setenv("VERTEX_CHAT_MODEL", "gemini-3.5-flash")
+    monkeypatch.setenv("VERTEX_CHAT_LOCATION", "global")
+    assert estimate_cost(1_000_000, 2_000_000) == 19.5
 
 
 def test_missing_ragas_marks_the_trace_skipped(tmp_path, monkeypatch):
