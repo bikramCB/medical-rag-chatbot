@@ -32,7 +32,7 @@ def score_trace(trace_id: str, reason: str, reference: str = "") -> dict:
         update_trace(trace_id, judge=payload)
         return payload
     except Exception as exc:
-        payload = {"status": "error", "reason": reason, "scores": {}, "error": str(exc)[:500]}
+        payload = {"status": "error", "reason": reason, "scores": {}, "error": str(exc)[:2000]}
         update_trace(trace_id, judge=payload)
         return payload
     payload = {"status": "done", "reason": reason, "scores": scores, "error": ""}

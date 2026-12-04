@@ -80,10 +80,15 @@ def vertex_chat_model():
     host = "https://aiplatform.googleapis.com" if location == "global" else f"https://{location}-aiplatform.googleapis.com"
     base_url = f"{host}/v1/projects/{project}/locations/{location}/endpoints/openapi"
 
-    def _bearer(request):
+    def _attach_bearer(request):
         if not credentials.valid:
             credentials.refresh(AuthRequest())
         request.headers["Authorization"] = f"Bearer {credentials.token}"
+
+    async def _attach_bearer_async(request):
+        # Ragas scores through the async client. Without this hook that client
+        # sends the placeholder api key and Vertex returns 401.
+        _attach_bearer(request)
 
     print(f"Chat model: Vertex {model} in {location}.")
     return ChatOpenAI(
@@ -93,7 +98,8 @@ def vertex_chat_model():
         temperature=0.0,
         max_tokens=4096,
         extra_body={"google": {"thinking_config": {"thinking_budget": 0}}},
-        http_client=httpx.Client(event_hooks={"request": [_bearer]}, timeout=120),
+        http_client=httpx.Client(event_hooks={"request": [_attach_bearer]}, timeout=120),
+        http_async_client=httpx.AsyncClient(event_hooks={"request": [_attach_bearer_async]}, timeout=120),
     )
 
 _PROMPTS = yaml.safe_load(Path(__file__).with_name("prompts.yml").read_text(encoding="utf-8"))
