@@ -1410,6 +1410,8 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             save_trace(trace)
             if judge_reason:
                 schedule_judge(trace.id, judge_reason)
+            elif trace.used_retrieval and not trace.input_refused:
+                schedule_judge(trace.id, "retrieval")
             return payload
 
     def _chat_guarded(self, query: str, history, trace):

@@ -31,5 +31,7 @@ redis>=5,<6
 
 # MedCPT reranker. Docling uses the same torch and transformers.
 # Ragas scoring is separate: pip install -r requirements-eval.txt
+# Postgres copy of each chat turn. JSON traces still work if this is absent.
+psycopg[binary]>=3.2,<4
 torch>=2.2.2,<3
 transformers>=4.42,<6

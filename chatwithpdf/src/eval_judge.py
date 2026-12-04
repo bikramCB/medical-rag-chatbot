@@ -8,10 +8,13 @@ the answer came from retrieval.
 Ragas is imported inside the scoring call. The chat server still starts when
 the package is not installed; the trace is marked skipped.
 """
+import contextvars
 import math
 import re
 
 from observability import load_trace, metric_names, update_trace
+
+_billing_trace = contextvars.ContextVar("billing_trace", default="")
 
 
 def score_trace(trace_id: str, reason: str, reference: str = "") -> dict:
@@ -19,8 +22,9 @@ def score_trace(trace_id: str, reason: str, reference: str = "") -> dict:
     reference = (reference or record.get("reference_answer") or "").strip()
     if reference and reference != (record.get("reference_answer") or ""):
         record = update_trace(trace_id, reference_answer=reference)
-    names = metric_names(bool(record.get("used_retrieval")), bool(reference))
+    names = metric_names(bool(record.get("used_retrieval")), bool(reference), reason)
     update_trace(trace_id, judge={"status": "running", "reason": reason, "scores": {}, "error": ""})
+    billing = _billing_trace.set(trace_id)
     try:
         scores = _score_record(record, names, reference, reason)
     except ImportError:
@@ -36,7 +40,13 @@ def score_trace(trace_id: str, reason: str, reference: str = "") -> dict:
         payload = {"status": "error", "reason": reason, "scores": {}, "error": str(exc)[:2000]}
         update_trace(trace_id, judge=payload)
         return payload
-    payload = {"status": "done", "reason": reason, "scores": scores, "error": ""}
+    finally:
+        _billing_trace.reset(billing)
+    latest = load_trace(trace_id).get("judge") or {}
+    merged = dict(latest.get("scores") or {})
+    merged.update({name: value for name, value in scores.items() if value is not None})
+    kept_reason = latest.get("reason") if latest.get("reason") in {"thumbs_down", "missing_number", "offline"} else reason
+    payload = {"status": "done", "reason": kept_reason, "scores": merged, "error": ""}
     update_trace(trace_id, judge=payload)
     return payload
 
@@ -157,9 +167,51 @@ def _fallback_context_relevance(record: dict):
     return _finite(min(1.0, float(match.group(0))))
 
 
+try:
+    from langchain_core.callbacks import BaseCallbackHandler
+except ImportError:  # pragma: no cover - langchain-core is installed with the app
+    BaseCallbackHandler = object
+
+
+class _BillGemini(BaseCallbackHandler):
+    """Add the judge call's Gemini tokens onto the same trace row."""
+
+    def on_llm_end(self, response, **kwargs):
+        trace_id = _billing_trace.get()
+        prompt, completion = _usage_from(response)
+        if not trace_id or (not prompt and not completion):
+            return
+        try:
+            record = load_trace(trace_id)
+            update_trace(
+                trace_id,
+                prompt_tokens=int(record.get("prompt_tokens") or 0) + prompt,
+                completion_tokens=int(record.get("completion_tokens") or 0) + completion,
+            )
+        except Exception as exc:
+            print(f"WARNING: judge tokens for {trace_id} were not added ({exc}).")
+
+
+def _usage_from(response):
+    usage = {}
+    llm_output = getattr(response, "llm_output", None) or {}
+    if isinstance(llm_output, dict):
+        usage = llm_output.get("token_usage") or llm_output.get("usage") or {}
+    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    if prompt or completion:
+        return prompt, completion
+    try:
+        message = response.generations[0][0].message
+        meta = getattr(message, "usage_metadata", None) or {}
+        return int(meta.get("input_tokens") or 0), int(meta.get("output_tokens") or 0)
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return 0, 0
+
+
 def _judge_llm():
     from pdf_chatbot_api_format import vertex_chat_model
-    return vertex_chat_model()
+    return vertex_chat_model().with_config(callbacks=[_BillGemini()])
 
 
 def _judge_embeddings():
