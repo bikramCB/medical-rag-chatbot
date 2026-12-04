@@ -1,0 +1,3 @@
+# Offline and failure-triggered Ragas scores. The chat server does not import this.
+# Install from the repository root: pip install -r requirements-eval.txt
+ragas>=0.2.14,<0.3

@@ -436,12 +436,40 @@ with matrix_tab:
     if st.session_state.get("matrix"):
         show_matrix(st.session_state["matrix"])
 
+def send_feedback(trace_id: str, vote: str):
+    post_json("/feedback", {"trace_id": trace_id, "vote": vote}, timeout=30)
+    st.session_state.setdefault("feedback", {})[trace_id] = vote
+
+
 with chat_tab:
     if "history" not in st.session_state:
         st.session_state["history"] = []
+    votes = st.session_state.setdefault("feedback", {})
     for turn in st.session_state["history"]:
         with st.chat_message(turn["role"]):
             st.markdown(turn["content"])
+            trace_id = turn.get("trace_id") or ""
+            if turn["role"] != "assistant" or not trace_id:
+                continue
+            current_vote = votes.get(trace_id)
+            if current_vote == "up":
+                st.caption("Marked useful.")
+            elif current_vote == "down":
+                st.caption("Marked not useful. A quality check runs on this answer in the background.")
+            else:
+                useful, not_useful, _rest = st.columns([1, 1.4, 4])
+                if useful.button("Useful", key=f"up-{trace_id}"):
+                    try:
+                        send_feedback(trace_id, "up")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
+                if not_useful.button("Not useful", key=f"down-{trace_id}"):
+                    try:
+                        send_feedback(trace_id, "down")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
     question = st.chat_input("Ask about the loaded paper")
     if question:
         pdf_url = st.session_state.get("pdf_url")
@@ -464,7 +492,11 @@ with chat_tab:
                         payload["study_id"] = study_id
                     result = post_json("/chat", payload)
                     st.session_state["chat_result"] = result
-                    st.session_state["history"].append({"role": "assistant", "content": result.get("answer") or ""})
+                    st.session_state["history"].append({
+                        "role": "assistant",
+                        "content": result.get("answer") or "",
+                        "trace_id": result.get("trace_id") or "",
+                    })
                     if result.get("evidence_card"):
                         st.session_state["card"] = result["evidence_card"]
                 except Exception as exc:

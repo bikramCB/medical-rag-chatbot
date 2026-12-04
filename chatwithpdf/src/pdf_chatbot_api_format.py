@@ -118,7 +118,8 @@ class QueryRouter(BaseModel):
         "limitations_extractor",
         "title_generation",
         "description_generation",
-    ] = Field(..., description="The name of the tool to use for the given query.")
+        "out_of_scope",
+    ] = Field(..., description="The name of the tool to use for the given query. Use out_of_scope when the question is not about the loaded research paper.")
 
 
 class CitedClaim(BaseModel):
@@ -283,7 +284,8 @@ def body_documents(documents):
 
 def format_labeled_chunks(documents) -> str:
     """Show the model the same CHUNK_N ids that citation mapping uses."""
-    parts = []
+    from guardrails import SOURCE_DATA_NOTICE
+    parts = [SOURCE_DATA_NOTICE]
     for index, doc in enumerate(documents):
         section = doc.metadata.get("section_category", "Front matter")
         page = doc.metadata.get("page_number", "N/A")
@@ -417,6 +419,16 @@ def apply_claim_guardrails(answer: str, quote_checks: list) -> str:
         unsupported = check.get("unsupported_numbers") or []
         if unsupported:
             note = f"Unverified numbers in claim ({', '.join(str(x) for x in unsupported)}): \"{claim_label}\""
+            if note not in seen_notes:
+                seen_notes.add(note)
+                warnings.append(note)
+
+        uncited = check.get("uncited_numbers") or []
+        if uncited:
+            note = (
+                f"Number is in the retrieved text but not in the cited chunk "
+                f"({', '.join(str(x) for x in uncited)}): \"{claim_label}\""
+            )
             if note not in seen_notes:
                 seen_notes.add(note)
                 warnings.append(note)
@@ -695,7 +707,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         enriched = f"{grounded} {' '.join(mesh_additions)}".strip() if mesh_additions else grounded
         try:
             prompt = get_prompt("expand", "template").format(query=enriched)
-            expanded = self.llm.invoke([HumanMessage(content=prompt)]).content.strip()
+            expanded = self._llm_invoke([HumanMessage(content=prompt)], stage_name="expand").content.strip()
             expanded = expanded[:1000].strip()
             if expanded:
                 print(f"Expanded search query: {expanded}")
@@ -809,10 +821,17 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                     print(f"WARNING: {role} search skipped ({exc}).")
                     continue
                 label = os.path.basename(pdf_path)
+                from study_bundle import belongs_to_study
+                kept_extra = []
                 for doc in extra:
+                    if not belongs_to_study(doc, study_id):
+                        print(f"Skipping {role} chunk tagged to a different study.")
+                        continue
                     doc.metadata["doc_role"] = role
                     doc.metadata["study_id"] = study_id
                     doc.metadata["bundle_source"] = label
+                    kept_extra.append(doc)
+                extra = kept_extra
                 print(f"Companion {role} ({label}): {len(extra)} chunks.")
                 docs = merge_unique_documents(docs, extra, max_total=k + 8)
         except Exception as exc:
@@ -848,10 +867,13 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                                 exclude_references=True,
                                 collection_name=self._weaviate_class_for_pdf(pdf_path),
                             )
+                            from study_bundle import belongs_to_study
                             for doc in companion:
+                                if not belongs_to_study(doc, study_id):
+                                    continue
                                 doc.metadata["doc_role"] = role
                                 doc.metadata["study_id"] = study_id
-                            extra.extend(companion)
+                                extra.append(doc)
                     before_len = len(docs)
                     docs = merge_unique_documents(docs, extra, max_total=k + 12)
                     if len(docs) > before_len:
@@ -863,6 +885,8 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             print(f"WARNING: Multi-hop retrieval skipped ({exc}).")
 
         print(f"Multi-hop retrieval returned {len(docs)} chunks after {hops_used} follow-up hop(s).")
+        from observability import set_hops
+        set_hops(hops_used)
         return docs
 
     def _retrieve(self, standalone_question: str, top_k: int = 8):
@@ -875,6 +899,8 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             expanded = standalone_question
         else:
             expanded = self._expand_medical_query(standalone_question)
+        from observability import set_expanded, set_retrieval
+        set_expanded(expanded)
         docs = self._retrieve_with_multi_hop(
             search_query=expanded,
             raw_query=standalone_question,
@@ -903,13 +929,14 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             role = (getattr(doc, "metadata", None) or {}).get("doc_role") or "main"
             role_counts[role] = role_counts.get(role, 0) + 1
         print(f"Two-stage retrieval kept {len(kept)} of {len(docs)} candidates. Roles: {role_counts}")
+        set_retrieval(len(docs), kept)
         return kept
 
     def _summarize_table(self, table_text: str) -> str:
         """Two sentences used as the table's embedding. The chunk text stays the full table."""
         try:
             prompt = get_prompt("table_summary", "template").format(table_text=(table_text or "")[:6000])
-            summary = self.llm.invoke([HumanMessage(content=prompt)]).content.strip()
+            summary = self._llm_invoke([HumanMessage(content=prompt)]).content.strip()
             if summary:
                 print("Summarized a table for embedding.")
             return summary
@@ -979,7 +1006,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
     def _summarize_long_doc_with_hierarchy(self, documents, instruction: str, direct_char_threshold: int = 14000) -> str:
         """Summarize short inputs in one call and long inputs by section, then synthesize."""
         def _call_llm(prompt: str) -> str:
-            response = self.llm.invoke([HumanMessage(content=prompt)])
+            response = self._llm_invoke([HumanMessage(content=prompt)])
             return getattr(response, "content", str(response)) or ""
 
         try:
@@ -1026,7 +1053,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                     task_description=task_description,
                     full_context=answer,
                 )
-                response = self.llm.invoke([SystemMessage(content=sys_msg)])
+                response = self._llm_invoke([SystemMessage(content=sys_msg)])
                 answer = response.content.strip()
             return {"answer": answer.strip(), "citations": []}
         except Exception as e:
@@ -1043,7 +1070,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         if sum(len(doc.page_content or "") for doc in context_docs) <= 14000:
             summary_prompt = PromptTemplate.from_template(get_prompt("summary", "template"))
             summary_chain = summary_prompt | self.llm | StrOutputParser()
-            answer = summary_chain.invoke({"pubtext": format_labeled_chunks(context_docs)})
+            answer = self._run_chain(summary_chain, {"pubtext": format_labeled_chunks(context_docs)})
         else:
             answer = self._summarize_long_doc_with_hierarchy(context_docs, summary_instruction)
         return answer, context_docs
@@ -1057,7 +1084,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         )
         title_prompt = PromptTemplate.from_template(get_prompt("title", "template"))
         title_chain = title_prompt | self.llm | StrOutputParser()
-        answer = title_chain.invoke({
+        answer = self._run_chain(title_chain, {
             "generation_prompt": get_prompt("title", "instructions").strip(),
             "document_text": full_document_text,
         })
@@ -1072,7 +1099,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         )
         description_prompt = PromptTemplate.from_template(get_prompt("description", "template"))
         description_chain = description_prompt | self.llm | StrOutputParser()
-        answer = description_chain.invoke({
+        answer = self._run_chain(description_chain, {
             "generation_prompt": get_prompt("description", "instructions").strip(),
             "document_text": full_document_text,
         })
@@ -1116,7 +1143,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
 
         if abstract_text:
             sys_msg = get_prompt("abstract", "plain_language").format(abstract_text=abstract_text)
-            response = self.llm.invoke([
+            response = self._llm_invoke([
                 SystemMessage(content=sys_msg),
                 HumanMessage(content=query),
             ])
@@ -1133,7 +1160,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                 sys_msg = get_prompt("abstract", "semantic").format(
                     context_for_llm=format_labeled_chunks(context_docs)
                 )
-                response = self.llm.invoke([
+                response = self._llm_invoke([
                     SystemMessage(content=sys_msg),
                     HumanMessage(content="Please identify and summarize the abstract from the provided text."),
                 ])
@@ -1178,7 +1205,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                 SystemMessage(content=get_prompt("references", "system")),
                 HumanMessage(content="\n".join(reference_content)),
             ]
-            response = self.llm.invoke(messages_for_llm)
+            response = self._llm_invoke(messages_for_llm)
             answer = response.content
         else:
             answer = "I could not find a 'References' section in the document."
@@ -1227,7 +1254,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                 section_type=section_type,
                 found_section_content=format_labeled_chunks(used_docs),
             )
-            response = self.llm.invoke([
+            response = self._llm_invoke([
                 SystemMessage(content=sys_msg),
                 HumanMessage(content=f"Summarize the {section_type} of the paper."),
             ])
@@ -1243,7 +1270,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                 sys_msg = get_prompt("key_findings", "fallback").format(
                     context_for_llm=format_labeled_chunks(context_docs)
                 )
-                response = self.llm.invoke([
+                response = self._llm_invoke([
                     SystemMessage(content=sys_msg),
                     HumanMessage(content="Generate a comprehensive summary of the key findings from the entire document."),
                 ])
@@ -1262,13 +1289,36 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         if sum(len(doc.page_content or "") for doc in context_docs) <= 14000:
             methodology_prompt = PromptTemplate.from_template(get_prompt("methodology", "template"))
             methodology_chain = methodology_prompt | self.llm | StrOutputParser()
-            answer = methodology_chain.invoke({"pubtext": format_labeled_chunks(context_docs)})
+            answer = self._run_chain(methodology_chain, {"pubtext": format_labeled_chunks(context_docs)})
         else:
             answer = self._summarize_long_doc_with_hierarchy(context_docs, method_instruction)
         return answer, context_docs
 
+    def _llm_invoke(self, messages, stage_name="generate"):
+        """Call the chat model, and add its time and token counts to the open trace."""
+        from observability import add_usage, stage
+        if stage_name:
+            with stage(stage_name):
+                response = self.llm.invoke(messages)
+        else:
+            response = self.llm.invoke(messages)
+        add_usage(response)
+        return response
+
+    def _run_chain(self, chain, payload):
+        from observability import stage
+        with stage("generate"):
+            return chain.invoke(payload)
+
+    def _rewrite_question(self, query, formatted_history) -> str:
+        from observability import set_rewritten, stage
+        with stage("rewrite"):
+            standalone_question = self.rewrite_chain.invoke({"chat_history": formatted_history, "query": query})
+        set_rewritten(standalone_question)
+        return standalone_question
+
     def _answer_from_retrieval(self, query, formatted_history, prompt_section, prompt_key, human_message, extra_fields=None):
-        standalone_question = self.rewrite_chain.invoke({"chat_history": formatted_history, "query": query})
+        standalone_question = self._rewrite_question(query, formatted_history)
         print(f"Step 0: Rewritten Standalone Question: \"{standalone_question}\"")
         print("Step 1: Two-stage retrieval (hybrid candidates, then cross-encoder)...")
         docs = self._retrieve(standalone_question)
@@ -1278,7 +1328,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         if prompt_section == "limitations":
             fields["standalone_question"] = standalone_question
         sys_msg = get_prompt(prompt_section, prompt_key).format(**fields)
-        response = self.llm.invoke([
+        response = self._llm_invoke([
             SystemMessage(content=sys_msg),
             HumanMessage(content=human_message),
         ])
@@ -1316,7 +1366,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
 
     def _answer_specific_qa(self, query, formatted_history):
         print("Executing: Hybrid Search and Q&A")
-        standalone_question = self.rewrite_chain.invoke({"chat_history": formatted_history, "query": query})
+        standalone_question = self._rewrite_question(query, formatted_history)
         print(f"Step 0: Rewritten Standalone Question: \"{standalone_question}\"")
         print("Step 1: Two-stage retrieval (hybrid candidates, then cross-encoder)...")
         docs = self._retrieve(standalone_question)
@@ -1325,7 +1375,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             formatted_history=formatted_history,
             context_for_llm=format_labeled_chunks(docs),
         )
-        response = self.llm.invoke([
+        response = self._llm_invoke([
             SystemMessage(content=sys_msg),
             HumanMessage(content=standalone_question),
         ])
@@ -1334,60 +1384,110 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
     def chat(self, query: str, history: list = None):
         """Pick a prompt from prompts.yml and answer with that task."""
         self.last_interaction_time = time.time()
+        from observability import begin_trace, live_judge_reason, record_answer, save_trace, schedule_judge
+
+        with begin_trace(query) as trace:
+            trace.pdf_url = getattr(self, "pdf_url", "") or ""
+            judge_reason = ""
+            try:
+                payload = self._chat_guarded(query, history, trace)
+                judge_reason = live_judge_reason(payload.get("quote_checks"), payload.get("input_refused"))
+            except Exception as e:
+                print(f"An error occurred during query processing: {e}")
+                print(f"Exception Type: {type(e)}")
+                traceback.print_exc()
+                trace.error = str(e)
+                payload = {"answer": f"An internal error occurred: {e}.", "citations": []}
+                record_answer(payload["answer"])
+            payload["trace_id"] = trace.id
+            save_trace(trace)
+            if judge_reason:
+                schedule_judge(trace.id, judge_reason)
+            return payload
+
+    def _chat_guarded(self, query: str, history, trace):
+        from guardrails import INPUT_REFUSAL, refused_user_input
+        from observability import record_answer, record_context, record_guardrail, set_route, stage
+
+        refusal = refused_user_input(query)
+        if refusal:
+            print("Guardrail: input refused before retrieval.")
+            trace.input_refused = True
+            set_route("input_refused")
+            record_answer(refusal)
+            return {"answer": refusal, "citations": [], "quote_checks": [], "input_refused": True}
+
+        with stage("route"):
+            chosen_tool = self._direct_route(query)
+        print(f"INTENT: Direct Router chose tool: {chosen_tool}")
+        set_route(chosen_tool)
+        if chosen_tool == "out_of_scope":
+            print("Guardrail: question is outside the loaded paper. Retrieval skipped.")
+            trace.input_refused = True
+            record_answer(INPUT_REFUSAL)
+            return {"answer": INPUT_REFUSAL, "citations": [], "quote_checks": [], "input_refused": True}
 
         if not self.all_documents:
             print("[SYSTEM] User returned! Reloading text chunks from Database...")
             self._load_data_from_weaviate()
             if not self.all_documents:
-                return {"answer": "Error reloading data from database.", "citations": []}
+                message = "Error reloading data from database."
+                trace.error = message
+                record_answer(message)
+                return {"answer": message, "citations": []}
 
         if not self.all_documents:
             print("Error: No paper content loaded. Cannot answer questions.")
-            return {"answer": "No documents available to process.", "citations": []}
+            message = "No documents available to process."
+            trace.error = message
+            record_answer(message)
+            return {"answer": message, "citations": []}
 
-        try:
-            history_parts = []
-            if history:
-                for turn in history:
-                    if turn.get("human"):
-                        history_parts.append(f"user: {turn['human']}")
-                    if turn.get("ai"):
-                        history_parts.append(f"assistant: {turn['ai']}")
-            formatted_history = "\n".join(history_parts)
+        history_parts = []
+        if history:
+            for turn in history:
+                if turn.get("human"):
+                    history_parts.append(f"user: {turn['human']}")
+                if turn.get("ai"):
+                    history_parts.append(f"assistant: {turn['ai']}")
+        formatted_history = "\n".join(history_parts)
 
-            chosen_tool = self._direct_route(query)
-            print(f"INTENT: Direct Router chose tool: {chosen_tool}")
-            runner = getattr(self, self._TASKS.get(chosen_tool, "_answer_specific_qa"))
-            answer, context_docs = runner(query, formatted_history)
-            quote_checks = []
-            if (
-                context_docs
-                and isinstance(answer, str)
-                and chosen_tool not in {"reference_extractor", "title_generation", "description_generation"}
-            ):
-                quote_checks = self._check_answer_quotes(answer, context_docs)
+        runner = getattr(self, self._TASKS.get(chosen_tool, "_answer_specific_qa"))
+        answer, context_docs = runner(query, formatted_history)
+        quote_checks = []
+        if (
+            context_docs
+            and isinstance(answer, str)
+            and chosen_tool not in {"reference_extractor", "title_generation", "description_generation"}
+        ):
+            from guardrails import ground_answer, llm_quote_check_needed
+            with stage("guardrail"):
+                quote_checks = ground_answer(answer, context_docs)
+                if llm_quote_check_needed(quote_checks):
+                    print("Guardrail: a number is missing from the retrieved chunks, so the quote check model will run.")
+                    llm_checks = self._check_answer_quotes(answer, context_docs)
+                    if llm_checks:
+                        quote_checks = llm_checks
+                else:
+                    print("Guardrail: number and citation check finished in code. No extra model call.")
                 answer = apply_claim_guardrails(answer, quote_checks)
-            final_answer, final_citation_list = apply_citations(answer, context_docs)
-            if context_docs and len(context_docs) > 12:
-                cited = {f"CHUNK_{index}" for index in cited_chunk_indexes(answer, len(context_docs))}
+        record_context(context_docs)
+        record_guardrail(quote_checks)
+        final_answer, final_citation_list = apply_citations(answer, context_docs)
+        if context_docs:
+            cited = {f"CHUNK_{index}" for index in cited_chunk_indexes(answer, len(context_docs))}
+            if cited:
                 final_citation_list = [item for item in final_citation_list if item.get("chunk") in cited]
-            print_result(final_answer, final_citation_list)
-            payload = {
-                "answer": final_answer,
-                "citations": final_citation_list,
-                "quote_checks": quote_checks,
-            }
-            if isinstance(self.evidence_card, dict):
-                payload["evidence_card"] = self.evidence_card
-            return payload
-        except Exception as e:
-            print(f"An error occurred during query processing: {e}")
-            print(f"Exception Type: {type(e)}")
-            traceback.print_exc()
-            answer = f"An internal error occurred: {e}."
-            print("\n--- Answer ---")
-            print(answer)
-            return {"answer": answer, "citations": []}
+        print_result(final_answer, final_citation_list)
+        record_answer(final_answer)
+        payload = {
+            "answer": final_answer,
+            "citations": final_citation_list,
+            "quote_checks": quote_checks,
+        }
+        if isinstance(self.evidence_card, dict):
+            payload["evidence_card"] = self.evidence_card
+        return payload
 
 
 def generate_details_for_chatbot(chatbot, title_task, description_task):

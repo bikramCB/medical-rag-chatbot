@@ -173,7 +173,8 @@ def metadata_from_properties(properties: dict) -> dict:
 
 def order_by_scores(documents: List[Document], scores: List[float], top_n: int) -> List[Document]:
     ranked = sorted(zip(scores, documents), key=lambda item: item[0], reverse=True)
-    return [doc for _, doc in ranked[:top_n]]
+    from guardrails import apply_rerank_margin
+    return apply_rerank_margin(ranked, top_n)
 
 
 def passages_for_rerank(doc: Document, window: int = 1500, stride: int = 800, max_windows: int = 4) -> List[str]:
@@ -210,50 +211,73 @@ def rerank_documents(query: str, documents: List[Document], top_n: int = 8, devi
         return []
     if top_n >= len(documents):
         top_n = len(documents)
+    from observability import note, stage
+
     enabled = os.getenv("RERANKER_ENABLED", "true").strip().lower()
     if enabled in ("0", "false", "no") or _reranker_failed:
+        if _reranker_failed:
+            note("reranker_fallback", "an earlier question already disabled the cross-encoder")
         return documents[:top_n]
 
     try:
-        import torch
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer
-
-        if _reranker is None:
-            print(f"Loading cross-encoder {RERANKER_MODEL_NAME} on {device}...")
-            tokenizer = AutoTokenizer.from_pretrained(RERANKER_MODEL_NAME)
-            model = AutoModelForSequenceClassification.from_pretrained(RERANKER_MODEL_NAME)
-            model.to(device)
-            model.eval()
-            _reranker = (tokenizer, model)
-
-        tokenizer, model = _reranker
-        pairs = []
-        for doc_index, doc in enumerate(documents):
-            for passage in passages_for_rerank(doc):
-                pairs.append((doc_index, passage))
-        scores = [float("-inf")] * len(documents)
-        with torch.no_grad():
-            for start in range(0, len(pairs), 8):
-                batch = pairs[start:start + 8]
-                inputs = tokenizer(
-                    [query] * len(batch),
-                    [passage for _, passage in batch],
-                    padding=True,
-                    truncation=True,
-                    max_length=512,
-                    return_tensors="pt",
-                )
-                inputs = {key: value.to(device) for key, value in inputs.items()}
-                logits = model(**inputs).logits.view(-1).float().cpu().tolist()
-                for (doc_index, _), score in zip(batch, logits):
-                    if score > scores[doc_index]:
-                        scores[doc_index] = score
-        print(f"Cross-encoder scored {len(documents)} candidates across {len(pairs)} passages.")
-        return order_by_scores(documents, scores, top_n)
+        with stage("rerank"):
+            return _rerank_loaded(query, documents, top_n, device)
     except Exception as e:
         _reranker_failed = True
+        note("reranker_fallback", str(e))
         print(f"WARNING: Cross-encoder rerank failed ({e}). Using hybrid order.")
         return documents[:top_n]
+
+
+def _rerank_loaded(query: str, documents: List[Document], top_n: int, device: str) -> List[Document]:
+    global _reranker
+    import torch
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    if _reranker is None:
+        print(f"Loading cross-encoder {RERANKER_MODEL_NAME} on {device}...")
+        tokenizer = AutoTokenizer.from_pretrained(RERANKER_MODEL_NAME)
+        model = AutoModelForSequenceClassification.from_pretrained(RERANKER_MODEL_NAME)
+        model.to(device)
+        model.eval()
+        _reranker = (tokenizer, model)
+
+    tokenizer, model = _reranker
+    pairs = []
+    for doc_index, doc in enumerate(documents):
+        for passage in passages_for_rerank(doc):
+            pairs.append((doc_index, passage))
+    scores = [float("-inf")] * len(documents)
+    with torch.no_grad():
+        for start in range(0, len(pairs), 8):
+            batch = pairs[start:start + 8]
+            inputs = tokenizer(
+                [query] * len(batch),
+                [passage for _, passage in batch],
+                padding=True,
+                truncation=True,
+                max_length=512,
+                return_tensors="pt",
+            )
+            inputs = {key: value.to(device) for key, value in inputs.items()}
+            logits = model(**inputs).logits.view(-1).float().cpu().tolist()
+            for (doc_index, _), score in zip(batch, logits):
+                if score > scores[doc_index]:
+                    scores[doc_index] = score
+    print(f"Cross-encoder scored {len(documents)} candidates across {len(pairs)} passages.")
+    return order_by_scores(documents, scores, top_n)
+
+
+def _documents_from_hybrid(response) -> List[Document]:
+    """Keep the fused rank score. It is a reciprocal-rank score, not a similarity."""
+    docs = []
+    for obj in response.objects:
+        metadata = metadata_from_properties(obj.properties)
+        score = getattr(getattr(obj, "metadata", None), "score", None)
+        if isinstance(score, (int, float)):
+            metadata["hybrid_rrf_score"] = float(score)
+        docs.append(Document(page_content=obj.properties["text"], metadata=metadata))
+    return docs
 
 
 class WeaviateStoreMixin:
@@ -418,15 +442,20 @@ class WeaviateStoreMixin:
         if not texts:
             return []
 
+        from contextlib import nullcontext
+        from observability import stage
+
         embeddings: List[List[float]] = []
         model = embedding_model_name()
         batches = pack_embedding_inputs(texts, max_count=min(self._EMBED_BATCH_SIZE, 20))
         print(f"Getting {len(texts)} Vertex embeddings using model: {model} in {len(batches)} requests")
+        timer = stage("embed") if task_type == "RETRIEVAL_QUERY" else nullcontext()
 
-        for batch in batches:
-            batch_embeddings = self._embed_batch(batch, task_type)
-            embeddings.extend(batch_embeddings)
-            print(f"  Processed {len(embeddings)}/{len(texts)} texts...")
+        with timer:
+            for batch in batches:
+                batch_embeddings = self._embed_batch(batch, task_type)
+                embeddings.extend(batch_embeddings)
+                print(f"  Processed {len(embeddings)}/{len(texts)} texts...")
 
         return embeddings
 
@@ -646,9 +675,12 @@ class WeaviateStoreMixin:
         Bibliography chunks are left out unless exclude_references is False.
         Optionally filters by study_id and/or doc_role values (e.g., ["supplement", "protocol"]).
         """
+        from observability import note, stage
+
         print("Executing Hybrid Search (RRF)...")
         if not self.weaviate_client or not self.weaviate_client.is_ready():
             print("ERROR: Weaviate client is not ready in _perform_hybrid_search.")
+            note("weaviate_error", "client is not ready")
             return []
 
         class_name = (collection_name or self.weaviate_class_name or "").strip()
@@ -685,41 +717,42 @@ class WeaviateStoreMixin:
             query_vector = query_embeddings[0]
 
         try:
-            # 2. Execute Hybrid Query
-            response = collection.query.hybrid(
-                query=query,
-                vector=query_vector,
-                fusion_type=HybridFusion.RANKED,
-                limit=k,
-                filters=search_filter,
-                return_metadata=["score"],
-            )
-
-            docs = []
-            for obj in response.objects:
-                metadata = metadata_from_properties(obj.properties)
-                docs.append(Document(page_content=obj.properties["text"], metadata=metadata))
-
-            return docs
-
-        except Exception as e:
-            print(f"Error during native search: {e}")
-            if search_filter is None:
-                return []
-            try:
+            with stage("hybrid_search"):
+                # 2. Execute Hybrid Query
                 response = collection.query.hybrid(
                     query=query,
                     vector=query_vector,
                     fusion_type=HybridFusion.RANKED,
                     limit=k,
+                    filters=search_filter,
                     return_metadata=["score"],
                 )
-                docs = []
-                for obj in response.objects:
-                    metadata = metadata_from_properties(obj.properties)
-                    docs.append(Document(page_content=obj.properties["text"], metadata=metadata))
+
+                docs = _documents_from_hybrid(response)
+                if not docs:
+                    note("empty_hybrid", class_name)
+                return docs
+
+        except Exception as e:
+            print(f"Error during native search: {e}")
+            note("weaviate_error", str(e))
+            if search_filter is None:
+                return []
+            try:
+                with stage("hybrid_search"):
+                    response = collection.query.hybrid(
+                        query=query,
+                        vector=query_vector,
+                        fusion_type=HybridFusion.RANKED,
+                        limit=k,
+                        return_metadata=["score"],
+                    )
+                    docs = _documents_from_hybrid(response)
                 print(f"Hybrid search without filters returned {len(docs)} chunks.")
+                if not docs:
+                    note("empty_hybrid", class_name)
                 return docs
             except Exception as retry_error:
                 print(f"Error during unfiltered search: {retry_error}")
+                note("weaviate_error", str(retry_error))
                 return []

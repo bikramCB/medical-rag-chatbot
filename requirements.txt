@@ -30,5 +30,6 @@ pypdf>=5.1,<6
 redis>=5,<6
 
 # MedCPT reranker. Docling uses the same torch and transformers.
+# Ragas scoring is separate: pip install -r requirements-eval.txt
 torch>=2.2.2,<3
 transformers>=4.42,<6

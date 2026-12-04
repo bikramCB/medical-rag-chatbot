@@ -1,0 +1,394 @@
+"""One local trace for every chat question.
+
+The file records the route, retrieved chunks, stage timings, token counts,
+guardrail flags, and a later thumbs vote. It does not call a judge. Scoring
+lives in eval_judge.py and runs only after a bad vote, a missing number, or
+an offline golden-set run.
+"""
+import contextvars
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+_current = contextvars.ContextVar("chat_trace", default=None)
+_locks_guard = threading.Lock()
+_locks = {}
+
+_MAX_CHUNKS = 40
+_MAX_CHARS = 4000
+_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def trace_dir() -> Path:
+    raw = (os.getenv("TRACE_DIR") or "").strip()
+    if raw:
+        return Path(raw)
+    return Path(__file__).resolve().parents[2] / "data" / "traces"
+
+
+def live_judge_enabled() -> bool:
+    return (os.getenv("EVAL_LIVE_JUDGE", "true") or "").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def live_judge_reason(quote_checks, input_refused: bool) -> str:
+    """Reference-free scoring runs when the number check fails.
+
+    A thumbs-down uses the same scorer later, from the feedback endpoint.
+    Ordinary answers are not scored on the live path.
+    """
+    if input_refused or not live_judge_enabled():
+        return ""
+    for check in quote_checks or []:
+        if check.get("unsupported_numbers"):
+            return "missing_number"
+    return ""
+
+
+def metric_names(used_retrieval: bool, has_reference: bool) -> list[str]:
+    """Which Ragas scores apply to this trace.
+
+    Context precision and recall need a written reference, so they stay on
+    the offline golden set. Summary routes skip ranking scores because those
+    answers are not built from the reranked list.
+    """
+    names = ["faithfulness", "answer_relevancy"]
+    if used_retrieval:
+        names.append("context_relevance")
+    if used_retrieval and has_reference:
+        names.extend(["context_precision", "context_recall"])
+    return names
+
+
+class TraceSession:
+    def __init__(self, query: str):
+        self.id = uuid.uuid4().hex
+        self.started = time.perf_counter()
+        self.query = query or ""
+        self.pdf_url = ""
+        self.doc_id = ""
+        self.study_id = ""
+        self.route = ""
+        self.rewritten = ""
+        self.expanded = ""
+        self.hops = 0
+        self.used_retrieval = False
+        self.rerank_candidates = 0
+        self.rerank_kept = 0
+        self.top_rerank_score = None
+        self.reranker_fallback = False
+        self.retrieved = []
+        self.context = []
+        self.context_omitted = 0
+        self.stages = {}
+        self.events = []
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.input_refused = False
+        self.quote_checks = []
+        self.answer = ""
+        self.error = ""
+
+    def add_stage(self, name: str, elapsed_ms: float):
+        self.stages[name] = round(self.stages.get(name, 0.0) + elapsed_ms, 1)
+
+    def to_dict(self) -> dict:
+        return {
+            "trace_id": self.id,
+            "pdf_url": self.pdf_url,
+            "doc_id": self.doc_id,
+            "study_id": self.study_id,
+            "query": self.query,
+            "route": self.route,
+            "rewritten": self.rewritten,
+            "expanded": self.expanded,
+            "used_retrieval": self.used_retrieval,
+            "hops": self.hops,
+            "rerank_candidates": self.rerank_candidates,
+            "rerank_kept": self.rerank_kept,
+            "top_rerank_score": self.top_rerank_score,
+            "reranker_fallback": self.reranker_fallback,
+            "retrieved": self.retrieved,
+            "context": self.context,
+            "context_omitted": self.context_omitted,
+            "stages_ms": self.stages,
+            "wall_ms": round((time.perf_counter() - self.started) * 1000, 1),
+            "events": self.events[:20],
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "input_refused": self.input_refused,
+            "quote_checks": self.quote_checks,
+            "answer": self.answer,
+            "error": self.error,
+            "feedback": None,
+            "judge": None,
+        }
+
+
+def current():
+    return _current.get()
+
+
+@contextmanager
+def begin_trace(query: str):
+    session = TraceSession(query)
+    token = _current.set(session)
+    try:
+        yield session
+    finally:
+        _current.reset(token)
+
+
+@contextmanager
+def stage(name: str):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        session = _current.get()
+        if session is not None and name:
+            session.add_stage(name, (time.perf_counter() - start) * 1000)
+
+
+def note(kind: str, detail: str = ""):
+    session = _current.get()
+    if session is None:
+        return
+    if kind == "reranker_fallback":
+        session.reranker_fallback = True
+    session.events.append({"kind": kind, "detail": (detail or "")[:500]})
+
+
+def add_usage(response):
+    session = _current.get()
+    if session is None or response is None:
+        return
+    prompt, completion = _usage_counts(response)
+    session.prompt_tokens += prompt
+    session.completion_tokens += completion
+
+
+def set_route(name: str):
+    session = _current.get()
+    if session is not None:
+        session.route = name or ""
+
+
+def set_rewritten(text: str):
+    session = _current.get()
+    if session is not None:
+        session.rewritten = text or ""
+
+
+def set_expanded(text: str):
+    session = _current.get()
+    if session is not None:
+        session.expanded = text or ""
+
+
+def set_hops(count: int):
+    session = _current.get()
+    if session is not None:
+        session.hops = int(count or 0)
+
+
+def set_retrieval(candidates: int, kept):
+    session = _current.get()
+    if session is None:
+        return
+    rows, _omitted = snapshot_chunks(kept)
+    session.used_retrieval = True
+    session.rerank_candidates = int(candidates or 0)
+    session.rerank_kept = len(list(kept or []))
+    session.retrieved = rows
+    scores = [row["rerank_score"] for row in rows if isinstance(row.get("rerank_score"), (int, float))]
+    session.top_rerank_score = max(scores) if scores else None
+
+
+def record_context(documents):
+    session = _current.get()
+    if session is None:
+        return
+    rows, omitted = snapshot_chunks(documents)
+    session.context = rows
+    session.context_omitted = omitted
+
+
+def record_guardrail(checks):
+    session = _current.get()
+    if session is None:
+        return
+    compact = []
+    for check in list(checks or [])[:12]:
+        compact.append({
+            "unsupported_numbers": list(check.get("unsupported_numbers") or []),
+            "uncited_numbers": list(check.get("uncited_numbers") or []),
+            "quote_found": bool(check.get("quote_found")),
+        })
+    session.quote_checks = compact
+
+
+def record_answer(answer: str):
+    session = _current.get()
+    if session is not None:
+        session.answer = answer or ""
+
+
+def snapshot_chunks(documents) -> tuple[list[dict], int]:
+    docs = list(documents or [])
+    rows = []
+    for rank, doc in enumerate(docs[:_MAX_CHUNKS]):
+        meta = getattr(doc, "metadata", None) or {}
+        text = getattr(doc, "page_content", "") or ""
+        score = meta.get("rerank_score")
+        hybrid = meta.get("hybrid_rrf_score")
+        rows.append({
+            "rank": rank,
+            "chunk_index": meta.get("chunk_index"),
+            "page": meta.get("page_number"),
+            "section": meta.get("section_category") or "",
+            "doc_role": meta.get("doc_role") or "main",
+            "rerank_score": float(score) if isinstance(score, (int, float)) else None,
+            "hybrid_rrf_score": float(hybrid) if isinstance(hybrid, (int, float)) else None,
+            "text": text[:_MAX_CHARS],
+        })
+    return rows, max(0, len(docs) - _MAX_CHUNKS)
+
+
+def save_trace(session: TraceSession) -> dict:
+    payload = session.to_dict()
+    try:
+        with _lock(session.id):
+            path = _path_for(session.id)
+            existing = _read(path)
+            if existing:
+                payload["feedback"] = existing.get("feedback")
+                payload["judge"] = existing.get("judge")
+                if existing.get("doc_id"):
+                    payload["doc_id"] = existing["doc_id"]
+                if existing.get("study_id"):
+                    payload["study_id"] = existing["study_id"]
+                if existing.get("reference_answer"):
+                    payload["reference_answer"] = existing["reference_answer"]
+            _write(path, payload)
+    except Exception as exc:
+        print(f"WARNING: trace {session.id} was not saved ({exc}).")
+    return payload
+
+
+def update_trace(trace_id: str, **fields) -> dict:
+    trace_id = _check_id(trace_id)
+    with _lock(trace_id):
+        path = _path_for(trace_id)
+        payload = _read(path)
+        if payload is None:
+            raise FileNotFoundError(trace_id)
+        payload.update(fields)
+        _write(path, payload)
+        return payload
+
+
+def save_feedback(trace_id: str, vote: str, comment: str = "") -> dict:
+    vote = (vote or "").strip().lower()
+    if vote not in {"up", "down"}:
+        raise ValueError("vote must be up or down")
+    return update_trace(trace_id, feedback={
+        "vote": vote,
+        "comment": (comment or "")[:500],
+        "at": time.time(),
+    })
+
+
+def load_trace(trace_id: str) -> dict:
+    trace_id = _check_id(trace_id)
+    payload = _read(_path_for(trace_id))
+    if payload is None:
+        raise FileNotFoundError(trace_id)
+    return payload
+
+
+def schedule_judge(trace_id: str, reason: str) -> bool:
+    if not live_judge_enabled() or not reason:
+        return False
+    threading.Thread(
+        target=_run_judge,
+        args=(trace_id, reason),
+        daemon=True,
+        name=f"judge-{trace_id[:8]}",
+    ).start()
+    return True
+
+
+def _run_judge(trace_id: str, reason: str):
+    try:
+        from eval_judge import score_trace
+        score_trace(trace_id, reason)
+    except Exception as exc:
+        print(f"WARNING: live judge failed for {trace_id} ({exc}).")
+        try:
+            update_trace(trace_id, judge={
+                "status": "error",
+                "reason": reason,
+                "error": str(exc)[:500],
+                "scores": {},
+            })
+        except Exception:
+            pass
+
+
+def _usage_counts(response) -> tuple[int, int]:
+    meta = getattr(response, "usage_metadata", None) or {}
+    if not isinstance(meta, dict):
+        meta = {}
+    prompt = meta.get("input_tokens") or meta.get("prompt_tokens") or 0
+    completion = meta.get("output_tokens") or meta.get("completion_tokens") or 0
+    if not prompt and not completion:
+        raw = getattr(response, "response_metadata", None) or {}
+        usage = {}
+        if isinstance(raw, dict):
+            usage = raw.get("token_usage") or raw.get("usage") or {}
+        if not isinstance(usage, dict):
+            usage = {}
+        prompt = usage.get("prompt_tokens") or usage.get("input_tokens") or 0
+        completion = usage.get("completion_tokens") or usage.get("output_tokens") or 0
+    try:
+        return int(prompt or 0), int(completion or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+
+
+def _check_id(trace_id: str) -> str:
+    trace_id = (trace_id or "").strip().lower()
+    if not _ID_RE.fullmatch(trace_id):
+        raise ValueError("trace_id must be 32 hex characters")
+    return trace_id
+
+
+def _path_for(trace_id: str) -> Path:
+    return trace_dir() / f"{trace_id}.json"
+
+
+def _lock(trace_id: str):
+    with _locks_guard:
+        lock = _locks.get(trace_id)
+        if lock is None:
+            lock = threading.Lock()
+            _locks[trace_id] = lock
+        return lock
+
+
+def _read(path: Path):
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write(path: Path, payload: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)

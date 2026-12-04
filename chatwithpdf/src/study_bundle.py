@@ -124,6 +124,15 @@ def query_needs_supplement(query: str, context_docs=None) -> bool:
     return bool(companion_roles_for_query(query, context_docs))
 
 
+def belongs_to_study(doc, study_id: str) -> bool:
+    """A chunk with no study tag is kept. A chunk tagged to another study is not."""
+    expected = (study_id or "").strip()
+    if not expected:
+        return True
+    other = ((getattr(doc, "metadata", None) or {}).get("study_id") or "").strip()
+    return (not other) or other == expected
+
+
 def pin_role_documents(selected, pool, roles, slots: int = 2, max_total: int = 12):
     """Keep a few companion chunks after the cross-encoder shortlist.
 
