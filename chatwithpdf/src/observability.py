@@ -16,12 +16,38 @@ from contextlib import contextmanager
 from pathlib import Path
 
 _current = contextvars.ContextVar("chat_trace", default=None)
+_index_current = contextvars.ContextVar("index_trace", default=None)
+_request_user = contextvars.ContextVar("request_user", default="")
 _locks_guard = threading.Lock()
 _locks = {}
 
 _MAX_CHUNKS = 40
 _MAX_CHARS = 4000
 _ID_RE = re.compile(r"[0-9a-f]{32}")
+_USER_RE = re.compile(r"^[a-z0-9][a-z0-9_.@-]{0,63}$")
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def normalize_user_id(raw: str) -> str:
+    """A typed id, not a password. Empty when the text is missing or not a safe token."""
+    text = (raw or "").strip().lower()
+    if not _USER_RE.fullmatch(text):
+        return ""
+    return text
+
+
+def bind_request_user(raw: str) -> str:
+    """Remember who opened this PDF so the ingest row can name them."""
+    user_id = normalize_user_id(raw)
+    _request_user.set(user_id)
+    return user_id
+
+
+def normalize_session_day(raw: str) -> str:
+    text = (raw or "").strip()
+    if not _DAY_RE.fullmatch(text):
+        return ""
+    return text
 
 
 def trace_dir() -> Path:
@@ -75,6 +101,8 @@ class TraceSession:
         self.started = time.perf_counter()
         self.query = query or ""
         self.session_id = ""
+        self.user_id = ""
+        self.session_day = ""
         self.pdf_url = ""
         self.doc_id = ""
         self.study_id = ""
@@ -106,6 +134,8 @@ class TraceSession:
         return {
             "trace_id": self.id,
             "session_id": self.session_id,
+            "user_id": self.user_id,
+            "session_day": self.session_day,
             "pdf_url": self.pdf_url,
             "doc_id": self.doc_id,
             "study_id": self.study_id,
@@ -331,6 +361,204 @@ def price_fields(prompt_tokens, completion_tokens) -> dict:
     }
 
 
+def embed_usd_per_million_chars() -> float:
+    """Vertex text-embedding-004 list price is $0.025 per million input characters.
+
+    Set VERTEX_EMBED_USD_PER_MILLION_CHARS when the bill uses a different rate.
+    """
+    raw = (os.getenv("VERTEX_EMBED_USD_PER_MILLION_CHARS") or "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    return 0.025
+
+
+def estimate_embed_cost(char_count) -> float:
+    chars = int(char_count or 0)
+    return round((chars / 1_000_000) * embed_usd_per_million_chars(), 6)
+
+
+class IndexSession:
+    """One open or parse of a PDF. Chat questions stay on TraceSession."""
+
+    def __init__(self, pdf_url: str):
+        self.id = uuid.uuid4().hex
+        self.started = time.perf_counter()
+        self.pdf_url = pdf_url or ""
+        self.user_id = _request_user.get() or ""
+        self.content_hash = ""
+        self.cache_hit = False
+        self.parser = ""
+        self.chunk_count = 0
+        self.element_count = 0
+        self.figures_sent = 0
+        self.figures_kept = 0
+        self.stages = {}
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.embed_chars = 0
+        self.embed_tokens = 0
+        self.error = ""
+
+    def add_stage(self, name: str, elapsed_ms: float):
+        self.stages[name] = round(self.stages.get(name, 0.0) + float(elapsed_ms), 1)
+
+    def to_dict(self) -> dict:
+        wall_ms = round((time.perf_counter() - self.started) * 1000, 1)
+        chat_cost = estimate_cost(self.prompt_tokens, self.completion_tokens)
+        embed_cost = estimate_embed_cost(self.embed_chars)
+        return {
+            "ingest_id": self.id,
+            "pdf_url": self.pdf_url,
+            "user_id": self.user_id,
+            "content_hash": self.content_hash,
+            "cache_hit": self.cache_hit,
+            "parser": self.parser,
+            "chunk_count": int(self.chunk_count or 0),
+            "element_count": int(self.element_count or 0),
+            "figures_sent": int(self.figures_sent or 0),
+            "figures_kept": int(self.figures_kept or 0),
+            "wall_ms": wall_ms,
+            "latency_ms": wall_ms,
+            "spans": [{"name": name, "latency_ms": ms} for name, ms in self.stages.items()],
+            "stages_ms": dict(self.stages),
+            "prompt_tokens": int(self.prompt_tokens or 0),
+            "completion_tokens": int(self.completion_tokens or 0),
+            "embed_chars": int(self.embed_chars or 0),
+            "embed_tokens": int(self.embed_tokens or 0),
+            **price_fields(self.prompt_tokens, self.completion_tokens),
+            "chat_cost_usd": chat_cost,
+            "embed_cost_usd": embed_cost,
+            "cost_usd": round(chat_cost + embed_cost, 6),
+            "embed_usd_per_million_chars": embed_usd_per_million_chars(),
+            "error": self.error,
+            "at": time.time(),
+        }
+
+
+def start_index(pdf_url: str) -> IndexSession:
+    """Open an ingest record. finish_index writes it when PaperChatBot.__init__ returns."""
+    session = IndexSession(pdf_url)
+    _index_current.set(session)
+    return session
+
+
+def note_index(**fields) -> None:
+    session = _index_current.get()
+    if session is None:
+        return
+    for name, value in fields.items():
+        if hasattr(session, name):
+            setattr(session, name, value)
+
+
+def add_index_span(name: str, elapsed_ms: float) -> None:
+    session = _index_current.get()
+    if session is not None and name:
+        session.add_stage(name, elapsed_ms)
+
+
+@contextmanager
+def index_stage(name: str):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        add_index_span(name, (time.perf_counter() - start) * 1000)
+
+
+def note_gemini_usage(prompt_tokens, completion_tokens) -> None:
+    """Count a raw Gemini HTTP call, such as a figure description, on the open ingest."""
+    session = _index_current.get()
+    if session is None:
+        return
+    try:
+        session.prompt_tokens += int(prompt_tokens or 0)
+        session.completion_tokens += int(completion_tokens or 0)
+    except (TypeError, ValueError):
+        return
+
+
+def note_embed_usage(char_count: int, token_count: int, task_type: str) -> None:
+    """Count document embeddings on the open ingest. Query embeddings stay on the chat."""
+    session = _index_current.get()
+    if session is None or task_type != "RETRIEVAL_DOCUMENT":
+        return
+    session.embed_chars += int(char_count or 0)
+    session.embed_tokens += int(token_count or 0)
+
+
+def index_token_callback():
+    """LangChain callback. Bills Gemini calls made while a PDF is opening."""
+    from langchain_core.callbacks import BaseCallbackHandler
+
+    class _BillIndex(BaseCallbackHandler):
+        def on_llm_end(self, response, **kwargs):
+            session = _index_current.get()
+            if session is None or _current.get() is not None:
+                return
+            prompt, completion = _callback_usage(response)
+            session.prompt_tokens += prompt
+            session.completion_tokens += completion
+
+    return _BillIndex()
+
+
+def _callback_usage(response) -> tuple[int, int]:
+    usage = {}
+    llm_output = getattr(response, "llm_output", None) or {}
+    if isinstance(llm_output, dict):
+        usage = llm_output.get("token_usage") or llm_output.get("usage") or {}
+    if not isinstance(usage, dict):
+        usage = {}
+    try:
+        prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    except (TypeError, ValueError):
+        prompt, completion = 0, 0
+    if prompt or completion:
+        return prompt, completion
+    try:
+        message = response.generations[0][0].message
+        meta = getattr(message, "usage_metadata", None) or {}
+        return int(meta.get("input_tokens") or 0), int(meta.get("output_tokens") or 0)
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return 0, 0
+
+
+def finish_index() -> dict | None:
+    """Write the open ingest record. A missing session is a no-op."""
+    session = _index_current.get()
+    _index_current.set(None)
+    if session is None:
+        return None
+    payload = session.to_dict()
+    # price_fields also writes cost_usd for the Gemini portion. Keep the combined total.
+    chat_cost = payload["chat_cost_usd"]
+    payload["cost_usd"] = round(chat_cost + payload["embed_cost_usd"], 6)
+    try:
+        event = trace_dir() / "indexes" / "events" / f"{session.id}.json"
+        _write(event, payload)
+        if payload.get("pdf_url"):
+            _write(trace_dir() / "indexes" / f"{_pdf_key(payload['pdf_url'])}.json", payload)
+        if payload.get("content_hash") and payload["content_hash"] != "default_index":
+            _write(trace_dir() / "indexes" / "by_hash" / f"{payload['content_hash']}.json", payload)
+        _mirror_ingest(payload)
+    except Exception as exc:
+        print(f"WARNING: ingest {session.id} was not saved ({exc}).")
+    return payload
+
+
+def _mirror_ingest(payload: dict) -> None:
+    try:
+        from trace_db import upsert_ingest
+        upsert_ingest(payload)
+    except Exception as exc:
+        print(f"WARNING: ingest {payload.get('ingest_id')} was not copied to Postgres ({exc}).")
+
+
 def record_index(pdf_url: str, elapsed_ms: float, chunk_count: int):
     """One record for opening or indexing a PDF. Later session reports attach it."""
     pdf_url = (pdf_url or "").strip()
@@ -339,6 +567,7 @@ def record_index(pdf_url: str, elapsed_ms: float, chunk_count: int):
     payload = {
         "pdf_url": pdf_url,
         "latency_ms": round(float(elapsed_ms), 1),
+        "wall_ms": round(float(elapsed_ms), 1),
         "chunk_count": int(chunk_count or 0),
         "at": time.time(),
     }
@@ -396,6 +625,9 @@ def summarize_session(session_id: str) -> dict:
     pdf_url = index.get("pdf_url") or (turns[0].get("pdf_url") if turns else "")
     return {
         "session_id": session_id,
+        "user_id": index.get("user_id") or (turns[0].get("user_id") if turns else "") or "",
+        "session_day": index.get("session_day") or (turns[0].get("session_day") if turns else "") or "",
+        "doc_id": index.get("doc_id") or (turns[0].get("doc_id") if turns else "") or "",
         "pdf_url": pdf_url,
         "turns": len(details),
         "wall_ms": round(sum(float(item.get("wall_ms") or 0) for item in turns), 1),
@@ -426,6 +658,10 @@ def save_trace(session: TraceSession) -> dict:
                     payload["reference_answer"] = existing["reference_answer"]
                 if existing.get("session_id") and not payload.get("session_id"):
                     payload["session_id"] = existing["session_id"]
+                if existing.get("user_id") and not payload.get("user_id"):
+                    payload["user_id"] = existing["user_id"]
+                if existing.get("session_day") and not payload.get("session_day"):
+                    payload["session_day"] = existing["session_day"]
             _write(path, payload)
             _link_session(payload)
             _mirror_turn(payload)
@@ -543,6 +779,80 @@ def _pdf_key(pdf_url: str) -> str:
     return hashlib.sha256(pdf_url.encode("utf-8")).hexdigest()[:16]
 
 
+def summarize_user(user_id: str) -> dict:
+    """Every session this person started, across days and PDFs."""
+    user_id = normalize_user_id(user_id)
+    if not user_id:
+        raise ValueError("user_id must start with a letter or digit and use only letters, digits, . _ @ -")
+    index = _read(_user_path(user_id)) or {"user_id": user_id, "sessions": []}
+    sessions = []
+    for item in index.get("sessions") or []:
+        session_id = (item.get("session_id") or "").strip().lower()
+        if not _ID_RE.fullmatch(session_id):
+            continue
+        try:
+            report = summarize_session(session_id)
+        except FileNotFoundError:
+            continue
+        sessions.append({
+            "session_id": session_id,
+            "session_day": item.get("day") or report.get("session_day") or "",
+            "pdf_url": report.get("pdf_url") or item.get("pdf_url") or "",
+            "doc_id": report.get("doc_id") or item.get("doc_id") or "",
+            "turns": report.get("turns") or 0,
+            "wall_ms": report.get("wall_ms") or 0,
+            "prompt_tokens": report.get("prompt_tokens") or 0,
+            "completion_tokens": report.get("completion_tokens") or 0,
+            "cost_usd": report.get("cost_usd") or 0,
+            "votes": report.get("votes") or {},
+        })
+    return {
+        "user_id": user_id,
+        "sessions": len(sessions),
+        "turns": sum(item["turns"] for item in sessions),
+        "wall_ms": round(sum(float(item["wall_ms"] or 0) for item in sessions), 1),
+        "prompt_tokens": sum(int(item["prompt_tokens"] or 0) for item in sessions),
+        "completion_tokens": sum(int(item["completion_tokens"] or 0) for item in sessions),
+        "cost_usd": round(sum(float(item["cost_usd"] or 0) for item in sessions), 6),
+        "by_session": sessions,
+    }
+
+
+def _user_path(user_id: str) -> Path:
+    return trace_dir() / "users" / f"{user_id}.json"
+
+
+def _link_user(session_index: dict):
+    user_id = normalize_user_id(session_index.get("user_id") or "")
+    session_id = (session_index.get("session_id") or "").strip().lower()
+    if not user_id or not _ID_RE.fullmatch(session_id):
+        return
+    path = _user_path(user_id)
+    with _lock(f"user{user_id}"):
+        current = _read(path) or {"user_id": user_id, "sessions": []}
+        sessions = list(current.get("sessions") or [])
+        found = False
+        for item in sessions:
+            if item.get("session_id") == session_id:
+                if session_index.get("pdf_url"):
+                    item["pdf_url"] = session_index["pdf_url"]
+                if session_index.get("doc_id"):
+                    item["doc_id"] = session_index["doc_id"]
+                if session_index.get("session_day"):
+                    item["day"] = session_index["session_day"]
+                found = True
+                break
+        if not found:
+            sessions.append({
+                "session_id": session_id,
+                "pdf_url": session_index.get("pdf_url") or "",
+                "doc_id": session_index.get("doc_id") or "",
+                "day": session_index.get("session_day") or "",
+            })
+        current["sessions"] = sessions
+        _write(path, current)
+
+
 def _link_session(payload: dict):
     session_id = (payload.get("session_id") or "").strip().lower()
     trace_id = (payload.get("trace_id") or "").strip().lower()
@@ -553,11 +863,20 @@ def _link_session(payload: dict):
         current_index = _read(path) or {"session_id": session_id, "pdf_url": "", "trace_ids": []}
         if payload.get("pdf_url"):
             current_index["pdf_url"] = payload["pdf_url"]
+        user_id = normalize_user_id(payload.get("user_id") or "")
+        if user_id:
+            current_index["user_id"] = user_id
+        day = normalize_session_day(payload.get("session_day") or "")
+        if day:
+            current_index["session_day"] = day
+        if payload.get("doc_id"):
+            current_index["doc_id"] = payload["doc_id"]
         ids = list(current_index.get("trace_ids") or [])
         if trace_id not in ids:
             ids.append(trace_id)
         current_index["trace_ids"] = ids
         _write(path, current_index)
+    _link_user(current_index)
 
 
 def _lock(trace_id: str):

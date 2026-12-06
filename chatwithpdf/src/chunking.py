@@ -201,7 +201,7 @@ def _vision_settings():
     return url, credentials.token
 
 
-def _describe_one_figure(image, url, token) -> str:
+def _describe_one_figure(image, url, token) -> tuple:
     """One Gemini call. Retries a rate limit so a parallel batch can finish."""
     import base64
     import time
@@ -234,14 +234,20 @@ def _describe_one_figure(image, url, token) -> str:
         time.sleep(20 * (attempt + 1))
     if response.status_code >= 400:
         print(f"Figure vision returned {response.status_code}. The figure caption is still indexed.")
-        return ""
+        return "", 0, 0
     payload = response.json()
+    usage = payload.get("usageMetadata") or {}
+    try:
+        prompt_tokens = int(usage.get("promptTokenCount") or 0)
+        completion_tokens = int(usage.get("candidatesTokenCount") or 0)
+    except (TypeError, ValueError):
+        prompt_tokens, completion_tokens = 0, 0
     parts = payload["candidates"][0]["content"]["parts"]
     text = " ".join(part.get("text", "") for part in parts).strip()
     if not text or text.upper() == "SKIP":
-        return ""
+        return "", prompt_tokens, completion_tokens
     print("Described one figure with Gemini Flash.")
-    return text
+    return text, prompt_tokens, completion_tokens
 
 
 def describe_figure(image) -> str:
@@ -256,7 +262,10 @@ def describe_figure(image) -> str:
         if settings is None:
             return ""
         url, token = settings
-        return _describe_one_figure(image, url, token)
+        text, prompt_tokens, completion_tokens = _describe_one_figure(image, url, token)
+        from observability import note_gemini_usage
+        note_gemini_usage(prompt_tokens, completion_tokens)
+        return text
     except Exception as exc:
         print(f"Figure vision skipped ({exc}).")
         return ""
@@ -276,6 +285,11 @@ def _describe_figures_together(images):
         workers = int(os.getenv("FIGURE_VISION_WORKERS", "5"))
         workers = max(1, min(workers, len(pending)))
         print(f"Describing {len(pending)} figures in parallel.")
+        try:
+            from observability import note_index
+            note_index(figures_sent=len(pending))
+        except Exception:
+            pass
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
                 pool.submit(_describe_one_figure, images[index], url, token): index
@@ -284,7 +298,10 @@ def _describe_figures_together(images):
             for future in as_completed(futures):
                 index = futures[future]
                 try:
-                    descriptions[index] = future.result()
+                    text, prompt_tokens, completion_tokens = future.result()
+                    descriptions[index] = text
+                    from observability import note_gemini_usage
+                    note_gemini_usage(prompt_tokens, completion_tokens)
                 except Exception as exc:
                     print(f"Figure vision skipped ({exc}).")
                     descriptions[index] = ""
@@ -330,6 +347,11 @@ def documents_from_docling(document, source: str):
             ordered.append(("element", element))
 
     descriptions = _describe_figures_together([image for _item, image in pictures])
+    try:
+        from observability import note_index
+        note_index(figures_kept=sum(1 for text in descriptions if text))
+    except Exception:
+        pass
     docs = []
     for kind, payload in ordered:
         if kind == "element":
@@ -451,7 +473,15 @@ class ChunkingMixin:
         self.pdf_file_bytes.seek(0)
         pdf_payload = self.pdf_file_bytes.read()
         self.pdf_file_bytes.seek(0)
+        import time as _time
+        _parse_started = _time.perf_counter()
         raw_docs = self._parse_pdf(pdf_payload)
+        try:
+            from observability import add_index_span, note_index
+            add_index_span("parse", (_time.perf_counter() - _parse_started) * 1000)
+            note_index(element_count=len(raw_docs or []))
+        except Exception:
+            pass
 
         if not raw_docs:
             print("No documents were loaded successfully. Exiting.")
@@ -459,6 +489,7 @@ class ChunkingMixin:
             return
 
         # Sort the documents by page number before processing
+        _chunk_started = _time.perf_counter()
         raw_docs.sort(key=lambda x: x.metadata.get("page_number", 0))
 
         # --- Step 2: NEW LOGIC - Process elements sequentially ---
@@ -623,6 +654,12 @@ class ChunkingMixin:
 
         self.all_documents = final_chunks
         print(f"Chunking complete. Original elements: {len(raw_docs)}, Final intelligent chunks: {len(self.all_documents)}")
+        try:
+            from observability import add_index_span, note_index
+            add_index_span("chunk", (_time.perf_counter() - _chunk_started) * 1000)
+            note_index(chunk_count=len(self.all_documents))
+        except Exception:
+            pass
 
         self._index_chunks_in_weaviate()
         self.pdf_file_bytes = None
@@ -640,6 +677,11 @@ class ChunkingMixin:
             raw_docs = documents_from_docling(result.document, self.normalized_pdf_url)
             print(f"Docling parsed {len(raw_docs)} elements from the PDF.")
             if raw_docs:
+                try:
+                    from observability import note_index
+                    note_index(parser="docling")
+                except Exception:
+                    pass
                 return raw_docs
             print("Docling returned no text. Falling back to Unstructured hi_res.")
         except Exception as e:
@@ -677,6 +719,11 @@ class ChunkingMixin:
                 metadata.update(element_bbox(el))
                 raw_docs.append(Document(page_content=text, metadata=metadata))
             print(f"Unstructured parsed {len(elements)} elements from the PDF.")
+            try:
+                from observability import note_index
+                note_index(parser="unstructured")
+            except Exception:
+                pass
         except Exception as e:
             print(f"Error parsing PDF from memory with unstructured: {e}.")
         return raw_docs

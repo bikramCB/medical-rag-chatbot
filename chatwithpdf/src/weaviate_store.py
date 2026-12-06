@@ -424,13 +424,26 @@ class WeaviateStoreMixin:
             raise EmbeddingGenerationError(
                 f"Vertex embedding {model} returned {response.status_code}: {response.text[:300]}"
             )
-        predictions = response.json().get("predictions") or []
+        body = response.json()
+        predictions = body.get("predictions") or []
         vectors = []
+        embed_tokens = 0
         for prediction in predictions:
-            values = (prediction.get("embeddings") or {}).get("values")
+            embedding = prediction.get("embeddings") or {}
+            values = embedding.get("values")
             if not isinstance(values, list) or not values:
                 raise EmbeddingGenerationError("Vertex embedding response did not contain a vector.")
             vectors.append(values)
+            stats = embedding.get("statistics") or {}
+            try:
+                embed_tokens += int(stats.get("token_count") or 0)
+            except (TypeError, ValueError):
+                pass
+        try:
+            from observability import note_embed_usage
+            note_embed_usage(sum(len(text or "") for text in texts), embed_tokens, task_type)
+        except Exception:
+            pass
         if len(vectors) != len(texts):
             raise EmbeddingGenerationError(
                 f"Vertex returned {len(vectors)} vectors for {len(texts)} texts."
@@ -505,8 +518,15 @@ class WeaviateStoreMixin:
         print(f"Indexing {len(self.all_documents)} chunks...")
 
         # 1. Generate Embeddings via API
+        import time as _time
         texts = [text_to_embed(doc) for doc in self.all_documents]
+        _embed_started = _time.perf_counter()
         embeddings = self._get_embeddings_from_api(texts)
+        try:
+            from observability import add_index_span
+            add_index_span("embed", (_time.perf_counter() - _embed_started) * 1000)
+        except Exception:
+            pass
 
         if not embeddings or len(embeddings) != len(self.all_documents):
             print("Error: Document/Embedding count mismatch or failed to get embeddings.")
@@ -514,6 +534,7 @@ class WeaviateStoreMixin:
 
         collection = self.weaviate_client.collections.get(self.weaviate_class_name)
 
+        _write_started = _time.perf_counter()
         try:
             with collection.batch.dynamic() as batch:
                 for i, doc in enumerate(self.all_documents):
@@ -544,6 +565,11 @@ class WeaviateStoreMixin:
 
         except Exception as e:
             print(f"Error indexing chunks: {e}")
+        try:
+            from observability import add_index_span
+            add_index_span("weaviate_write", (_time.perf_counter() - _write_started) * 1000)
+        except Exception:
+            pass
 
         # KILL PIPELINE RAM: Explicitly delete the heavy vectors from memory
         del embeddings

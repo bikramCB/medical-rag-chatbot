@@ -1,12 +1,20 @@
 from flask import Flask, Response, request, jsonify
 from pdf_chatbot_api_format import PaperChatBot, generate_details_for_chatbot, EmbeddingGenerationError, get_prompt
-from observability import record_index, save_feedback, schedule_judge, summarize_session, update_trace
+from observability import (
+    bind_request_user,
+    normalize_session_day,
+    normalize_user_id,
+    save_feedback,
+    schedule_judge,
+    summarize_session,
+    summarize_user,
+    update_trace,
+)
 from highlight_pdf import paint_citation_boxes
 from matrix import build_matrix, unique_pdf_urls
 from pathlib import Path
 from stateless_synthesis import shared_document_lock, state_get, state_set, stateless_mode
 import os
-import time
 import logging
 import concurrent.futures
 import threading
@@ -136,9 +144,7 @@ def _load_bot(pdf_url: str, force: bool = False):
         chatbot = None
     if chatbot is None:
         logger.info("Creating chatbot for %s", pdf_url)
-        opened = time.perf_counter()
         chatbot = PaperChatBot(pdf_url=pdf_url)
-        record_index(pdf_url, (time.perf_counter() - opened) * 1000, len(chatbot.all_documents or []))
         if not chatbot.all_documents:
             raise RuntimeError(_startup_error(chatbot, pdf_url))
         chatbot_cache[normalized] = chatbot
@@ -203,6 +209,11 @@ def chat_endpoint():
     session_id = (data.get("session_id") or "").strip()
     requested_study = (data.get("study_id") or "").strip()
     request_history = data.get('history') or []
+    raw_user = data.get("user_id") or ""
+    if str(raw_user).strip() and not normalize_user_id(raw_user):
+        return jsonify({"error": "user_id must start with a letter or digit and use only letters, digits, . _ @ -"}), 400
+    user_id = bind_request_user(raw_user)
+    session_day = normalize_session_day(data.get("session_day") or "")
 
     if not pdf_url or not query:
         return jsonify({"error": "Missing 'pdf_url' or 'query' in request body"}), 400
@@ -211,7 +222,13 @@ def chat_endpoint():
         with _document_bot(pdf_url) as (chatbot, _docs, record):
             record = _apply_requested_study(chatbot, record, pdf_url, requested_study)
             history = _session_history(pdf_url, session_id, request_history)
-            result = chatbot.chat(query, history, session_id=session_id)
+            result = chatbot.chat(
+                query,
+                history,
+                session_id=session_id,
+                user_id=user_id,
+                session_day=session_day,
+            )
             _store_session(pdf_url, session_id, record, history, query, result.get("answer") or "")
             result["doc_id"] = record.get("doc_id") or ""
             result["study_id"] = record.get("study_id") or ""
@@ -264,6 +281,15 @@ def session_endpoint(session_id):
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
+
+@app.route("/users/<user_id>", methods=["GET"])
+def user_endpoint(user_id):
+    """Every session for one user id: days, PDFs, tokens, and chat cost."""
+    try:
+        return jsonify(summarize_user(user_id))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
 def _read_pdf_bytes(pdf_url: str) -> bytes:
     if os.path.isfile(pdf_url):
         with open(pdf_url, "rb") as handle:
@@ -300,6 +326,10 @@ def scorecard_endpoint():
     pdf_url = data.get('pdf_url')
     if not pdf_url:
         return jsonify({"error": "Missing 'pdf_url' in request body"}), 400
+    raw_user = data.get("user_id") or ""
+    if str(raw_user).strip() and not normalize_user_id(raw_user):
+        return jsonify({"error": "user_id must start with a letter or digit and use only letters, digits, . _ @ -"}), 400
+    bind_request_user(raw_user)
 
     try:
         with _document_bot(pdf_url) as (chatbot, _docs, record):
