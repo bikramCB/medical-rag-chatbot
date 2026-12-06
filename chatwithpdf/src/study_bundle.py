@@ -133,17 +133,35 @@ def belongs_to_study(doc, study_id: str) -> bool:
     return (not other) or other == expected
 
 
-def pin_role_documents(selected, pool, roles, slots: int = 2, max_total: int = 12):
-    """Keep a few companion chunks after the cross-encoder shortlist.
+def _pin_key(doc) -> tuple:
+    meta = getattr(doc, "metadata", None) or {}
+    return (
+        meta.get("chunk_index"),
+        meta.get("page_number"),
+        (getattr(doc, "page_content", "") or "")[:120],
+        meta.get("doc_role"),
+    )
 
-    The slots are appended. They do not replace the main-paper hits, so a
-    question about the article itself stays ranked as before.
+
+def _pin_score(doc) -> float:
+    score = (getattr(doc, "metadata", None) or {}).get("rerank_score")
+    if isinstance(score, (int, float)) and score == score and score not in (float("inf"), float("-inf")):
+        return float(score)
+    return float("-inf")
+
+
+def pin_role_documents(selected, pool, roles, slots: int = 2, max_total: int = 12):
+    """Keep the best-scored companion chunks after the main-paper shortlist.
+
+    The cross-encoder margin compares every chunk with the best article hit, so a
+    supplement or protocol page is often dropped even when it answers the question.
+    These slots are filled from the scores already computed, highest first. They
+    are appended and do not replace the main-paper hits.
     """
     chosen = list(selected or [])
     seen = set()
     for doc in chosen:
-        meta = getattr(doc, "metadata", None) or {}
-        seen.add((meta.get("chunk_index"), meta.get("page_number"), (getattr(doc, "page_content", "") or "")[:120], meta.get("doc_role")))
+        seen.add(_pin_key(doc))
     for role in sorted(roles or []):
         already = 0
         for doc in chosen:
@@ -152,16 +170,19 @@ def pin_role_documents(selected, pool, roles, slots: int = 2, max_total: int = 1
         need = slots - already
         if need <= 0:
             continue
+        waiting = []
         for doc in pool or []:
-            if need <= 0 or len(chosen) >= max_total:
-                break
             meta = getattr(doc, "metadata", None) or {}
             if (meta.get("doc_role") or "") != role:
                 continue
-            key = (meta.get("chunk_index"), meta.get("page_number"), (getattr(doc, "page_content", "") or "")[:120], meta.get("doc_role"))
-            if key in seen:
+            if _pin_key(doc) in seen:
                 continue
+            waiting.append(doc)
+        waiting.sort(key=_pin_score, reverse=True)
+        for doc in waiting:
+            if need <= 0 or len(chosen) >= max_total:
+                break
             chosen.append(doc)
-            seen.add(key)
+            seen.add(_pin_key(doc))
             need -= 1
     return chosen

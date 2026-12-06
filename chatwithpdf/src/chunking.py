@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from langchain.schema import Document
 from unstructured.partition.pdf import partition_pdf
 
-_docling_converter = None
+_docling_converters = {}
 
 _DOCLING_ELEMENT_TYPES = {
     "section_header": "Title",
@@ -201,21 +201,36 @@ def _vision_settings():
     return url, credentials.token
 
 
+def figure_image_bytes(image) -> tuple:
+    """JPEG for the vision call. The long edge stays within 1600 px so axis labels remain readable."""
+    from io import BytesIO
+
+    prepared = image
+    if getattr(prepared, "mode", "") not in {"RGB", "L"}:
+        prepared = prepared.convert("RGB")
+    width, height = prepared.size
+    longest = max(width, height)
+    if longest > 1600:
+        scale = 1600 / float(longest)
+        prepared = prepared.resize((max(1, int(width * scale)), max(1, int(height * scale))))
+    buffer = BytesIO()
+    prepared.save(buffer, format="JPEG", quality=90)
+    return buffer.getvalue(), "image/jpeg"
+
+
 def _describe_one_figure(image, url, token) -> tuple:
     """One Gemini call. Retries a rate limit so a parallel batch can finish."""
     import base64
     import time
-    from io import BytesIO
 
     import requests
 
-    buffer = BytesIO()
-    image.save(buffer, format="PNG")
+    payload, mime = figure_image_bytes(image)
     body = {
         "contents": [{
             "role": "user",
             "parts": [
-                {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(buffer.getvalue()).decode("ascii")}},
+                {"inline_data": {"mime_type": mime, "data": base64.b64encode(payload).decode("ascii")}},
                 {"text": _FIGURE_PROMPT},
             ],
         }],
@@ -372,26 +387,135 @@ def documents_from_docling(document, source: str):
     return docs
 
 
-def _get_docling_converter():
-    global _docling_converter
-    if _docling_converter is None:
-        from docling.document_converter import DocumentConverter
+def text_layer_is_rich(page_texts) -> bool:
+    """True when the PDF already stores real text, so a second OCR pass is wasted.
 
+    A scanned page contributes almost no characters. One journal page contributes
+    hundreds. The layout model and the table model still run either way.
+    """
+    rich = 0
+    total = 0
+    for text in list(page_texts or [])[:8]:
+        chars = len("".join((text or "").split()))
+        total += chars
+        if chars >= 80:
+            rich += 1
+    return rich >= 1 and total >= 400
+
+
+def pdf_has_text_layer(pdf_payload: bytes) -> bool:
+    try:
+        from io import BytesIO
+
+        from pypdf import PdfReader
+
+        reader = PdfReader(BytesIO(pdf_payload))
+        texts = []
+        for page in list(reader.pages)[:8]:
+            try:
+                texts.append(page.extract_text() or "")
+            except Exception:
+                texts.append("")
+        return text_layer_is_rich(texts)
+    except Exception as exc:
+        print(f"Text-layer check failed ({exc}). Docling will OCR the PDF.")
+        return False
+
+
+def _docling_thread_count() -> int:
+    raw = (os.getenv("DOCLING_THREADS") or "").strip()
+    try:
+        count = int(raw) if raw else min(4, os.cpu_count() or 2)
+    except ValueError:
+        count = 4
+    return max(1, count)
+
+
+def configure_docling_options(options, do_ocr: bool):
+    """Layout settings for one converter.
+
+    A text-layer PDF skips OCR and uses TableFormer fast with cell matching, so the
+    PDF's own text still fills each cell. A scan keeps the accurate table model.
+    Page batches cover a short paper in one pass. Missing fields are left alone.
+    """
+    options.generate_picture_images = True
+    options.images_scale = 1.0
+    options.do_ocr = bool(do_ocr)
+    options.do_table_structure = True
+    for name, value in (("layout_batch_size", 8), ("table_batch_size", 8), ("ocr_batch_size", 4)):
+        if hasattr(options, name):
+            setattr(options, name, value)
+    table_options = getattr(options, "table_structure_options", None)
+    if table_options is not None:
+        if hasattr(table_options, "do_cell_matching"):
+            table_options.do_cell_matching = True
+        mode_name = (os.getenv("DOCLING_TABLE_MODE") or ("fast" if not do_ocr else "accurate")).strip().lower()
+        if hasattr(table_options, "mode") and mode_name in {"fast", "accurate"}:
+            try:
+                from docling.datamodel.pipeline_options import TableFormerMode
+
+                table_options.mode = TableFormerMode.FAST if mode_name == "fast" else TableFormerMode.ACCURATE
+            except Exception:
+                pass
+    return options
+
+
+def _get_docling_converter(do_ocr: bool):
+    key = bool(do_ocr)
+    cached = _docling_converters.get(key)
+    if cached is not None:
+        return cached
+    from docling.document_converter import DocumentConverter
+
+    try:
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import PdfPipelineOptions
+        from docling.document_converter import PdfFormatOption
+
+        options = configure_docling_options(PdfPipelineOptions(), key)
         try:
-            from docling.datamodel.base_models import InputFormat
-            from docling.datamodel.pipeline_options import PdfPipelineOptions
-            from docling.document_converter import PdfFormatOption
+            from docling.datamodel.pipeline_options import AcceleratorOptions
 
-            options = PdfPipelineOptions()
-            options.generate_picture_images = True
-            options.images_scale = 1.0
-            _docling_converter = DocumentConverter(
-                format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
-            )
-        except Exception as exc:
-            print(f"Docling picture images are unavailable ({exc}). Figures will not be described.")
-            _docling_converter = DocumentConverter()
-    return _docling_converter
+            options.accelerator_options = AcceleratorOptions(num_threads=_docling_thread_count())
+        except Exception:
+            pass
+        converter = DocumentConverter(
+            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
+        )
+    except Exception as exc:
+        print(f"Docling picture images are unavailable ({exc}). Figures will not be described.")
+        converter = DocumentConverter()
+    _docling_converters[key] = converter
+    return converter
+
+
+def warm_docling() -> None:
+    """Load the no-OCR layout models before the first upload.
+
+    Those weights otherwise load inside the first paper's parse timer. A 6-page
+    article was taking about a minute for that reason. Later papers already reuse
+    the converter.
+    """
+    try:
+        converter = _get_docling_converter(False)
+    except Exception as exc:
+        print(f"Docling warmup skipped ({exc}).")
+        return
+    try:
+        from io import BytesIO
+
+        from docling.datamodel.base_models import DocumentStream
+        from pypdf import PdfWriter
+
+        writer = PdfWriter()
+        writer.add_blank_page(width=612, height=792)
+        buffer = BytesIO()
+        writer.write(buffer)
+        buffer.seek(0)
+        converter.convert(DocumentStream(name="warmup.pdf", stream=buffer))
+        print("Docling layout models are loaded.")
+    except Exception as exc:
+        print(f"Docling warmup skipped ({exc}).")
 
 
 def element_bbox(element) -> dict:
@@ -671,9 +795,13 @@ class ChunkingMixin:
 
             from docling.datamodel.base_models import DocumentStream
 
-            print("Parsing PDF from memory with Docling...")
+            use_ocr = not pdf_has_text_layer(pdf_payload)
+            if use_ocr:
+                print("Parsing PDF from memory with Docling. No text layer, so OCR is on.")
+            else:
+                print("Parsing PDF from memory with Docling. Text layer found, so OCR is off.")
             stream = DocumentStream(name="paper.pdf", stream=BytesIO(pdf_payload))
-            result = _get_docling_converter().convert(stream)
+            result = _get_docling_converter(use_ocr).convert(stream)
             raw_docs = documents_from_docling(result.document, self.normalized_pdf_url)
             print(f"Docling parsed {len(raw_docs)} elements from the PDF.")
             if raw_docs:
