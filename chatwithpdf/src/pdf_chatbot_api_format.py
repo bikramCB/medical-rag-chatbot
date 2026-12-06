@@ -485,6 +485,22 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
     }
 
     def __init__(self, pdf_url: str):
+        from observability import finish_index, note_index, start_index
+
+        start_index(pdf_url)
+        try:
+            self._construct(pdf_url)
+        except Exception as exc:
+            note_index(error=str(exc)[:500])
+            raise
+        finally:
+            note_index(
+                content_hash=getattr(self, "rag_index_name", "") or "",
+                chunk_count=len(getattr(self, "all_documents", None) or []),
+            )
+            finish_index()
+
+    def _construct(self, pdf_url: str):
         self.pdf_url = pdf_url
         self.normalized_pdf_url = self.pdf_url.split('?')[0]
         self.full_papers_content: str = ""
@@ -511,6 +527,8 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             file_hash = hashlib.sha256(self.pdf_file_bytes.getvalue()).hexdigest()
             print(f"File Content Hash: {file_hash}")
             self.rag_index_name = file_hash
+            from observability import note_index
+            note_index(content_hash=file_hash)
         except Exception as e:
             print(f"Warning: Could not download PDF or generate hash. Error: {e}")
             self.rag_index_name = "default_index"
@@ -526,7 +544,8 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                 pass
         atexit.register(cleanup_temp)
 
-        self.llm = vertex_chat_model()
+        from observability import index_token_callback
+        self.llm = vertex_chat_model(callbacks=[index_token_callback()])
 
         self.rewrite_chain = self._create_rewrite_chain()
         self.last_interaction_time = time.time()
@@ -572,7 +591,11 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                 self._setup_weaviate_schema()
                 if self._check_weaviate_for_data():
                     print(f"Found existing data for Content Hash {self.rag_index_name}. Loading...")
+                    from observability import add_index_span, note_index
+                    note_index(cache_hit=True)
+                    loaded = time.perf_counter()
                     self._load_data_from_weaviate()
+                    add_index_span("load", (time.perf_counter() - loaded) * 1000)
                     self.pdf_file_bytes = None
                 else:
                     print("No existing data found for this content. processing document...")
@@ -595,7 +618,10 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         if self.all_documents and self.rag_index_name != "default_index":
             try:
                 print("Building clinical scorecard...")
+                from observability import add_index_span
+                scored = time.perf_counter()
                 self.get_evidence_card()
+                add_index_span("scorecard", (time.perf_counter() - scored) * 1000)
             except Exception as e:
                 print(f"WARNING: Clinical scorecard was not built: {e}")
 
@@ -1388,14 +1414,25 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         ])
         return response.content, docs
 
-    def chat(self, query: str, history: list = None, session_id: str = ""):
+    def chat(self, query: str, history: list = None, session_id: str = "", user_id: str = "", session_day: str = ""):
         """Pick a prompt from prompts.yml and answer with that task."""
         self.last_interaction_time = time.time()
-        from observability import begin_trace, live_judge_reason, record_answer, save_trace, schedule_judge
+        from observability import (
+            begin_trace,
+            live_judge_reason,
+            normalize_session_day,
+            normalize_user_id,
+            record_answer,
+            save_trace,
+            schedule_judge,
+        )
 
         with begin_trace(query) as trace:
             trace.pdf_url = getattr(self, "pdf_url", "") or ""
             trace.session_id = (session_id or "").strip().lower()
+            trace.user_id = normalize_user_id(user_id)
+            trace.session_day = normalize_session_day(session_day)
+            trace.doc_id = getattr(self, "rag_index_name", "") or ""
             judge_reason = ""
             try:
                 payload = self._chat_guarded(query, history, trace)

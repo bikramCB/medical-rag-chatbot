@@ -10,10 +10,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "chatwithpdf" / "sr
 import observability
 from observability import (
     TraceSession,
+    add_index_span,
     begin_trace,
     estimate_cost,
+    estimate_embed_cost,
+    finish_index,
     live_judge_reason,
+    load_index,
     metric_names,
+    note_embed_usage,
+    note_gemini_usage,
+    note_index,
     record_answer,
     record_index,
     save_feedback,
@@ -21,7 +28,10 @@ from observability import (
     schedule_judge,
     snapshot_chunks,
     stage,
+    bind_request_user,
+    start_index,
     summarize_session,
+    summarize_user,
     update_trace,
 )
 
@@ -138,6 +148,79 @@ def test_session_rolls_up_latency_cost_and_chunk_previews(tmp_path, monkeypatch)
     assert report["questions"][0]["retrieval_quality"]["previews"][0]["page"] == 1
     assert report["index"]["chunk_count"] == 40
     assert estimate_cost(1_000_000, 0) == 0.15
+
+
+def test_user_id_groups_sessions_across_days(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_DIR", str(tmp_path))
+    first = "aa" * 16
+    second = "bb" * 16
+    with begin_trace("What was the endpoint?") as trace:
+        trace.session_id = first
+        trace.user_id = "alice.kim"
+        trace.session_day = "2026-12-05"
+        trace.pdf_url = "/papers/one.pdf"
+        trace.doc_id = "abc123"
+        trace.prompt_tokens = 100
+        trace.completion_tokens = 10
+        record_answer("Overall survival.")
+        save_trace(trace)
+    with begin_trace("What about the next paper?") as trace:
+        trace.session_id = second
+        trace.user_id = "alice.kim"
+        trace.session_day = "2026-12-06"
+        trace.pdf_url = "/papers/two.pdf"
+        trace.doc_id = "def456"
+        trace.prompt_tokens = 200
+        trace.completion_tokens = 20
+        record_answer("The hazard ratio.")
+        save_trace(trace)
+    report = summarize_user("alice.kim")
+    assert report["sessions"] == 2
+    assert report["turns"] == 2
+    assert report["prompt_tokens"] == 300
+    assert {item["session_day"] for item in report["by_session"]} == {"2026-12-05", "2026-12-06"}
+    assert {item["doc_id"] for item in report["by_session"]} == {"abc123", "def456"}
+    one = summarize_session(first)
+    assert one["user_id"] == "alice.kim"
+    assert one["doc_id"] == "abc123"
+
+
+def test_ingest_records_hash_latency_and_vertex_cost(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_DIR", str(tmp_path))
+    monkeypatch.setenv("VERTEX_INPUT_USD_PER_MILLION", "1.50")
+    monkeypatch.setenv("VERTEX_OUTPUT_USD_PER_MILLION", "9.00")
+    monkeypatch.setenv("VERTEX_EMBED_USD_PER_MILLION_CHARS", "0.025")
+    bind_request_user("alice.kim")
+    start_index("/uploads/paper.pdf")
+    note_index(
+        content_hash="abc123",
+        cache_hit=False,
+        parser="docling",
+        chunk_count=22,
+        element_count=80,
+        figures_sent=2,
+        figures_kept=1,
+    )
+    add_index_span("parse", 1200)
+    note_gemini_usage(1000, 100)
+    note_embed_usage(1_000_000, 200, "RETRIEVAL_DOCUMENT")
+    note_embed_usage(500, 10, "RETRIEVAL_QUERY")
+    payload = finish_index()
+    assert payload["content_hash"] == "abc123"
+    assert payload["user_id"] == "alice.kim"
+    assert payload["cache_hit"] is False
+    assert payload["embed_chars"] == 1_000_000
+    assert payload["embed_tokens"] == 200
+    assert payload["spans"][0]["name"] == "parse"
+    expected = round(estimate_cost(1000, 100) + estimate_embed_cost(1_000_000), 6)
+    assert payload["cost_usd"] == expected
+    assert estimate_embed_cost(1_000_000) == 0.025
+    saved = json.loads((tmp_path / "indexes" / "events" / f"{payload['ingest_id']}.json").read_text(encoding="utf-8"))
+    assert saved["chunk_count"] == 22
+    assert load_index("/uploads/paper.pdf")["content_hash"] == "abc123"
+    by_hash = json.loads((tmp_path / "indexes" / "by_hash" / "abc123.json").read_text(encoding="utf-8"))
+    assert by_hash["parser"] == "docling"
+    assert finish_index() is None
 
 
 def test_gemini_35_flash_uses_the_vertex_list_price(monkeypatch):

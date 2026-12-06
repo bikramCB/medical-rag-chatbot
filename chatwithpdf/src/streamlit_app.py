@@ -7,7 +7,9 @@ Then:
 """
 import hashlib
 import os
+import re
 import uuid
+from datetime import date
 from pathlib import Path
 
 import requests
@@ -38,6 +40,16 @@ PICO_FIELDS = (
 
 def api_base() -> str:
     return st.session_state.get("api_base", "http://127.0.0.1:5000").rstrip("/")
+
+
+_USER_RE = re.compile(r"^[a-z0-9][a-z0-9_.@-]{0,63}$")
+
+
+def current_user_id() -> str:
+    text = (st.session_state.get("user_id") or "").strip().lower()
+    if not _USER_RE.fullmatch(text):
+        return ""
+    return text
 
 
 def post_json(path: str, payload: dict, timeout: int = 600):
@@ -107,7 +119,10 @@ def _card_is_blank(card: dict) -> bool:
 def _load_scorecard(path: str, force: bool = False):
     previous = st.session_state.get("pdf_url")
     try:
-        card = post_json("/scorecard", {"pdf_url": path, "force": force})
+        body = {"pdf_url": path, "force": force}
+        if current_user_id():
+            body["user_id"] = current_user_id()
+        card = post_json("/scorecard", body)
         if not force and _card_is_blank(card) and not st.session_state.get(f"retried:{path}"):
             st.session_state[f"retried:{path}"] = True
             card = post_json("/scorecard", {"pdf_url": path, "force": True})
@@ -367,6 +382,18 @@ st.session_state.setdefault("api_base", "http://127.0.0.1:5000")
 force = False
 
 with st.sidebar:
+    if "user_id" not in st.session_state:
+        st.session_state["user_id"] = (st.query_params.get("user") or "").strip().lower()
+    st.text_input(
+        "User ID",
+        key="user_id",
+        help="Type the same id each visit. A new calendar day, or a different PDF, starts a new session. Cost and traces stay grouped under this id.",
+    )
+    typed_user = current_user_id()
+    if (st.session_state.get("user_id") or "").strip() and not typed_user:
+        st.caption("Use 1–64 characters: a letter or digit first, then letters, digits, . _ @ -")
+    elif typed_user and st.query_params.get("user") != typed_user:
+        st.query_params["user"] = typed_user
     uploaded = st.file_uploader("Upload a PDF", type=["pdf"])
     added = _absorb_uploads([uploaded] if uploaded is not None else [])
     library = st.session_state.get("library") or []
@@ -438,12 +465,19 @@ with matrix_tab:
         show_matrix(st.session_state["matrix"])
 
 def chat_session_id() -> str:
-    """One id for every question asked about the PDF loaded in this browser tab."""
+    """One conversation per user, PDF, and calendar day.
+
+    The same person coming back tomorrow gets a new session id and the same user id.
+    Switching papers also starts a new session. Questions in one sitting stay together.
+    """
     pdf_url = st.session_state.get("pdf_url") or ""
-    key = f"chat_session:{pdf_url}"
-    if key not in st.session_state:
-        st.session_state[key] = uuid.uuid4().hex
-    return st.session_state[key]
+    identity = f"{current_user_id()}|{pdf_url}|{date.today().isoformat()}"
+    if st.session_state.get("session_identity") != identity:
+        st.session_state["session_identity"] = identity
+        st.session_state["chat_session"] = uuid.uuid4().hex
+        st.session_state["history"] = []
+        st.session_state["chat_result"] = {}
+    return st.session_state["chat_session"]
 
 
 def send_feedback(trace_id: str, vote: str):
@@ -453,7 +487,27 @@ def send_feedback(trace_id: str, vote: str):
 
 with chat_tab:
     if st.session_state.get("pdf_url"):
-        st.caption(f"Session {chat_session_id()}")
+        who = current_user_id() or "(set a user id in the sidebar)"
+        st.caption(f"User {who} · day {date.today().isoformat()} · session {chat_session_id()}")
+        if current_user_id():
+            with st.expander("Usage for this user"):
+                try:
+                    usage = requests.get(f"{api_base()}/users/{current_user_id()}", timeout=30)
+                    body = usage.json()
+                    if usage.status_code >= 400:
+                        st.caption(body.get("error") or "Usage is not available yet.")
+                    else:
+                        st.caption(
+                            f"{body.get('sessions') or 0} sessions · {body.get('turns') or 0} questions · "
+                            f"chat cost ${body.get('cost_usd') or 0}"
+                        )
+                        rows = body.get("by_session") or []
+                        if rows:
+                            st.dataframe(rows, use_container_width=True, hide_index=True)
+                        else:
+                            st.caption("No saved sessions for this id yet. Ask a question and open this again.")
+                except Exception as exc:
+                    st.caption(str(exc))
     if "history" not in st.session_state:
         st.session_state["history"] = []
     votes = st.session_state.setdefault("feedback", {})
@@ -488,6 +542,11 @@ with chat_tab:
         st.session_state["history"].append({"role": "user", "content": question})
         if not pdf_url:
             st.session_state["history"].append({"role": "assistant", "content": "Load a PDF from the sidebar first."})
+        elif not current_user_id():
+            st.session_state["history"].append({
+                "role": "assistant",
+                "content": "Enter a user id in the sidebar first. The same id groups later days and other PDFs.",
+            })
         else:
             prior = []
             messages = st.session_state["history"][:-1]
@@ -501,6 +560,8 @@ with chat_tab:
                         "query": question,
                         "history": prior,
                         "session_id": chat_session_id(),
+                        "user_id": current_user_id(),
+                        "session_day": date.today().isoformat(),
                     }
                     study_id = ((st.session_state.get("study_bundle") or {}).get("study_id") or "").strip()
                     if not study_id:
