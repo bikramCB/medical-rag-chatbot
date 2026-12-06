@@ -60,7 +60,7 @@ from weaviate_store import (
 )
 
 
-def vertex_chat_model():
+def vertex_chat_model(callbacks=None):
     """Gemini on Vertex for every text step. Figures keep the separate vision model."""
     import httpx
     import google.auth
@@ -97,6 +97,7 @@ def vertex_chat_model():
         api_key="vertex",
         temperature=0.0,
         max_tokens=4096,
+        callbacks=callbacks,
         extra_body={"google": {"thinking_config": {"thinking_budget": 0}}},
         http_client=httpx.Client(event_hooks={"request": [_attach_bearer]}, timeout=120),
         http_async_client=httpx.AsyncClient(event_hooks={"request": [_attach_bearer_async]}, timeout=120),

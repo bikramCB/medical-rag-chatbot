@@ -211,7 +211,9 @@ def _usage_from(response):
 
 def _judge_llm():
     from pdf_chatbot_api_format import vertex_chat_model
-    return vertex_chat_model().with_config(callbacks=[_BillGemini()])
+    # Keep the real ChatOpenAI object. Ragas reads temperature, and a
+    # RunnableBinding from with_config does not have that field.
+    return vertex_chat_model(callbacks=[_BillGemini()])
 
 
 def _judge_embeddings():
