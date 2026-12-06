@@ -265,6 +265,16 @@ def _rerank_loaded(query: str, documents: List[Document], top_n: int, device: st
                 if score > scores[doc_index]:
                     scores[doc_index] = score
     print(f"Cross-encoder scored {len(documents)} candidates across {len(pairs)} passages.")
+    # The margin below keeps the main-paper shortlist. Companion chunks are often
+    # farther than that margin from the best article chunk, and the bundle pin
+    # needs their scores or it can only guess from hybrid order.
+    for doc, score in zip(documents, scores):
+        meta = getattr(doc, "metadata", None)
+        if not isinstance(meta, dict) or not isinstance(score, (int, float)):
+            continue
+        if score != score or score in (float("inf"), float("-inf")):
+            continue
+        meta["rerank_score"] = float(score)
     return order_by_scores(documents, scores, top_n)
 
 

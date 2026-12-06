@@ -517,5 +517,11 @@ def _build_study_bundle(main_pdf: str, supplement_pdfs: list, protocol_pdfs: lis
 
 if __name__ == '__main__':
     # Host '0.0.0.0' makes it accessible from outside a container.
+    # Load Docling before the first upload so that paper does not pay for model startup.
+    try:
+        from chunking import warm_docling
+        warm_docling()
+    except Exception as exc:
+        logger.warning("Docling warmup skipped (%s).", exc)
     app.run(host='0.0.0.0', port=5000, debug=False)
 

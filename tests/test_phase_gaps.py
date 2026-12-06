@@ -101,6 +101,44 @@ def test_review_scorecard_keeps_the_title_page_when_methods_are_absent():
     assert "narrative for this overview" in rendered
 
 
+def test_figure_jpeg_caps_the_long_edge_and_docling_batches_a_short_paper():
+    from PIL import Image
+
+    if "unstructured.partition.pdf" not in sys.modules:
+        partition_mod = types.ModuleType("unstructured.partition.pdf")
+        partition_mod.partition_pdf = lambda *_args, **_kwargs: []
+        sys.modules.setdefault("unstructured", types.ModuleType("unstructured"))
+        sys.modules.setdefault("unstructured.partition", types.ModuleType("unstructured.partition"))
+        sys.modules["unstructured.partition.pdf"] = partition_mod
+    from chunking import configure_docling_options, figure_image_bytes
+
+    wide = Image.new("RGB", (3200, 400), "white")
+    payload, mime = figure_image_bytes(wide)
+    assert mime == "image/jpeg"
+    assert payload[:2] == b"\xff\xd8"
+    assert Image.open(__import__("io").BytesIO(payload)).size[0] == 1600
+    small = Image.new("RGB", (200, 120), "white")
+    small_bytes, _mime = figure_image_bytes(small)
+    assert Image.open(__import__("io").BytesIO(small_bytes)).size == (200, 120)
+
+    class Options:
+        generate_picture_images = False
+        images_scale = 2.0
+        do_ocr = True
+        do_table_structure = False
+        layout_batch_size = 1
+        table_batch_size = 1
+        ocr_batch_size = 1
+        table_structure_options = types.SimpleNamespace(do_cell_matching=False, mode="accurate")
+
+    options = Options()
+    configure_docling_options(options, False)
+    assert options.do_ocr is False
+    assert options.layout_batch_size == 8
+    assert options.table_batch_size == 8
+    assert options.table_structure_options.do_cell_matching is True
+
+
 def test_sap_question_selects_protocol_and_not_the_appendix():
     from study_bundle import companion_roles_for_query, pin_role_documents, query_needs_supplement
 
@@ -117,6 +155,17 @@ def test_sap_question_selects_protocol_and_not_the_appendix():
     pinned = pin_role_documents([main], [main, sap], {"protocol"}, slots=2, max_total=4)
     assert pinned[0] is main
     assert sap in pinned
+    weak = Document(
+        page_content="The protocol cover page names the sponsor.",
+        metadata={"chunk_index": 0, "page_number": 1, "doc_role": "protocol", "rerank_score": 1.2},
+    )
+    strong = Document(
+        page_content="The non-inferiority margin is 5%.",
+        metadata={"chunk_index": 9, "page_number": 18, "doc_role": "protocol", "rerank_score": 11.4},
+    )
+    ranked = pin_role_documents([main], [weak, strong], {"protocol"}, slots=1, max_total=4)
+    assert strong in ranked
+    assert weak not in ranked
 
 
 def test_author_question_pins_the_title_page():

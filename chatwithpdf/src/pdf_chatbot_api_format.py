@@ -839,13 +839,14 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                 print(f"Query points at {sorted(missing)}, and this bundle has no such PDF.")
             roles = wanted & set(attached)
             self._companion_roles = set(roles)
-            # Four chunks per role. Enough to hold a definition, not enough to crowd out the article.
+            # Hybrid search only nominates candidates. The cross-encoder picks the
+            # two pages that stay, so a 29-chunk SAP is not limited to its first hits.
             for role in sorted(roles):
                 pdf_path = attached[role]
                 try:
                     extra = self._perform_hybrid_search(
                         search_query,
-                        k=4,
+                        k=12,
                         exclude_references=True,
                         collection_name=self._weaviate_class_for_pdf(pdf_path),
                         query_vector=query_vector,
