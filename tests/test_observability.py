@@ -12,9 +12,11 @@ from observability import (
     TraceSession,
     add_index_span,
     begin_trace,
+    delete_user_paper,
     estimate_cost,
     estimate_embed_cost,
     finish_index,
+    list_user_papers,
     live_judge_reason,
     load_index,
     metric_names,
@@ -23,6 +25,7 @@ from observability import (
     note_index,
     record_answer,
     record_index,
+    remember_user_paper,
     save_feedback,
     save_trace,
     schedule_judge,
@@ -183,6 +186,47 @@ def test_user_id_groups_sessions_across_days(tmp_path, monkeypatch):
     one = summarize_session(first)
     assert one["user_id"] == "alice.kim"
     assert one["doc_id"] == "abc123"
+
+
+def test_deleting_a_paper_removes_only_that_users_sessions(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_DIR", str(tmp_path))
+    monkeypatch.delenv("TRACE_DATABASE_URL", raising=False)
+
+    kept_session = "aa" * 16
+    gone_session = "bb" * 16
+    with begin_trace("question on one") as trace:
+        trace.session_id = gone_session
+        trace.user_id = "alice.kim"
+        trace.pdf_url = "/papers/one.pdf"
+        trace.doc_id = "abc123"
+        record_answer("one")
+        save_trace(trace)
+        gone_trace = trace.id
+    with begin_trace("question on two") as trace:
+        trace.session_id = kept_session
+        trace.user_id = "alice.kim"
+        trace.pdf_url = "/papers/two.pdf"
+        trace.doc_id = "def456"
+        record_answer("two")
+        save_trace(trace)
+        kept_trace = trace.id
+    remember_user_paper("alice.kim", "/papers/one.pdf", name="one.pdf", doc_id="abc123")
+    remember_user_paper("alice.kim", "/papers/two.pdf", name="two.pdf", doc_id="def456")
+    assert {item["name"] for item in list_user_papers("alice.kim")["papers"]} == {"one.pdf", "two.pdf"}
+
+    deleted = delete_user_paper("alice.kim", "/papers/one.pdf")
+    assert deleted["sessions_deleted"] == 1
+    assert deleted["traces_deleted"] == 1
+    assert not (tmp_path / f"{gone_trace}.json").is_file()
+    assert not (tmp_path / "sessions" / f"{gone_session}.json").is_file()
+    assert (tmp_path / f"{kept_trace}.json").is_file()
+    report = summarize_user("alice.kim")
+    assert report["sessions"] == 1
+    assert report["by_session"][0]["doc_id"] == "def456"
+    assert [item["doc_id"] for item in list_user_papers("alice.kim")["papers"]] == ["def456"]
+
+    with pytest.raises(FileNotFoundError):
+        delete_user_paper("alice.kim", "/papers/missing.pdf")
 
 
 def test_ingest_records_hash_latency_and_vertex_cost(tmp_path, monkeypatch):

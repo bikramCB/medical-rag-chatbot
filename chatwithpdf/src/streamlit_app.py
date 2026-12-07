@@ -81,7 +81,65 @@ def _remember_paper(path: str, name: str) -> bool:
         return False
     library.append({"name": name or Path(path).name, "path": path})
     st.session_state["library"] = library
+    _register_paper(path, name or Path(path).name)
     return True
+
+
+def _register_paper(path: str, name: str):
+    user_id = current_user_id()
+    if not user_id or not path:
+        return
+    try:
+        post_json(
+            f"/users/{user_id}/papers",
+            {"pdf_url": path, "name": name},
+            timeout=30,
+        )
+    except Exception:
+        pass
+
+
+def _reset_conversation():
+    st.session_state["chat_result"] = {}
+    st.session_state["history"] = []
+    st.session_state["study_bundle"] = {}
+    st.session_state["card"] = {}
+    st.session_state["card_error"] = ""
+    st.session_state["pdf_url"] = ""
+    st.session_state["scored_pdf"] = ""
+    st.session_state.pop("session_identity", None)
+    st.session_state.pop("chat_session", None)
+
+
+def _load_library_for_user(user_id: str):
+    """Show the papers saved for this id. A different id starts a clean list."""
+    if st.session_state.get("library_user") == user_id:
+        return
+    st.session_state["library_user"] = user_id
+    st.session_state["library"] = []
+    st.session_state["seen_uploads"] = []
+    st.session_state.pop("paper_pick", None)
+    st.session_state.pop("paper_pick_next", None)
+    _reset_conversation()
+    if not user_id:
+        return
+    try:
+        response = requests.get(f"{api_base()}/users/{user_id}/papers", timeout=30)
+        body = response.json()
+    except Exception as exc:
+        st.session_state["card_error"] = str(exc)
+        return
+    if response.status_code >= 400:
+        st.session_state["card_error"] = body.get("error") or "Could not load this user's papers."
+        return
+    st.session_state["library"] = [
+        {
+            "name": item.get("name") or Path(item.get("pdf_url") or "").name,
+            "path": item.get("pdf_url"),
+        }
+        for item in (body.get("papers") or [])
+        if item.get("pdf_url")
+    ]
 
 
 def _library_index(path: str) -> int:
@@ -387,26 +445,53 @@ with st.sidebar:
     st.text_input(
         "User ID",
         key="user_id",
-        help="Type the same id each visit. A new calendar day, or a different PDF, starts a new session. Cost and traces stay grouped under this id.",
+        help="Required before upload or questions. The same id brings this person's papers back. Removing a paper deletes its chats.",
     )
     typed_user = current_user_id()
+    _load_library_for_user(typed_user)
     if (st.session_state.get("user_id") or "").strip() and not typed_user:
         st.caption("Use 1–64 characters: a letter or digit first, then letters, digits, . _ @ -")
     elif typed_user and st.query_params.get("user") != typed_user:
         st.query_params["user"] = typed_user
-    uploaded = st.file_uploader("Upload a PDF", type=["pdf"])
+    if not typed_user:
+        st.info("Enter a user id before uploading a paper or asking a question.")
+        uploaded = None
+    else:
+        uploaded = st.file_uploader("Upload a PDF", type=["pdf"])
     added = _absorb_uploads([uploaded] if uploaded is not None else [])
     library = st.session_state.get("library") or []
     if added:
-        st.session_state["active_index"] = _library_index(added[-1])
+        st.session_state["paper_pick"] = _library_index(added[-1])
     if library:
+        pending = st.session_state.pop("paper_pick_next", None)
+        if pending is not None:
+            st.session_state["paper_pick"] = pending
+        if not isinstance(st.session_state.get("paper_pick"), int) or st.session_state["paper_pick"] >= len(library):
+            st.session_state["paper_pick"] = 0
         st.radio(
             "Loaded papers",
             options=list(range(len(library))),
             format_func=lambda index: f"{index + 1}. {library[index]['name']}",
-            key="active_index",
+            key="paper_pick",
         )
-        active_path = library[st.session_state["active_index"]]["path"]
+        active_path = library[st.session_state["paper_pick"]]["path"]
+        if st.button("Remove this paper and its chats", key="delete_paper"):
+            try:
+                response = requests.delete(
+                    f"{api_base()}/users/{typed_user}/papers",
+                    json={"pdf_url": active_path},
+                    timeout=60,
+                )
+                body = response.json()
+                if response.status_code >= 400:
+                    raise RuntimeError(body.get("error") or "The paper could not be removed.")
+                st.session_state["library"] = [item for item in library if item["path"] != active_path]
+                if st.session_state.get("pdf_url") == active_path:
+                    _reset_conversation()
+                st.session_state["paper_pick_next"] = 0
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
         rebuild = st.session_state.pop("scorecard_force", False)
         if rebuild or active_path != st.session_state.get("scored_pdf"):
             with st.spinner("Reading the paper. The first load parses, indexes, and checks outside sources."):
@@ -441,7 +526,11 @@ with stats_tab:
 
 with matrix_tab:
     st.write("Every PDF uploaded in this session is listed. Each path is one row. A disagreement is shown only when both papers print related intervals that do not agree.")
-    extra = st.file_uploader("Add more PDFs", type=["pdf"], accept_multiple_files=True, key="matrix_files")
+    if not current_user_id():
+        st.info("Enter a user id in the sidebar before adding papers.")
+        extra = []
+    else:
+        extra = st.file_uploader("Add more PDFs", type=["pdf"], accept_multiple_files=True, key="matrix_files")
     _absorb_uploads(extra)
     _sync_papers_text()
     paper_list = st.text_area("Papers", key="papers_text", height=120)
@@ -486,68 +575,63 @@ def send_feedback(trace_id: str, vote: str):
 
 
 with chat_tab:
-    if st.session_state.get("pdf_url"):
-        who = current_user_id() or "(set a user id in the sidebar)"
+    if not current_user_id():
+        st.info("Enter a user id in the sidebar. Questions stay closed until that id is set.")
+    elif not st.session_state.get("pdf_url"):
+        st.info("Upload a PDF from the sidebar. It stays on this user id, including after a refresh.")
+    else:
+        who = current_user_id()
         st.caption(f"User {who} · day {date.today().isoformat()} · session {chat_session_id()}")
-        if current_user_id():
-            with st.expander("Usage for this user"):
-                try:
-                    usage = requests.get(f"{api_base()}/users/{current_user_id()}", timeout=30)
-                    body = usage.json()
-                    if usage.status_code >= 400:
-                        st.caption(body.get("error") or "Usage is not available yet.")
+        with st.expander("Usage for this user"):
+            try:
+                usage = requests.get(f"{api_base()}/users/{who}", timeout=30)
+                body = usage.json()
+                if usage.status_code >= 400:
+                    st.caption(body.get("error") or "Usage is not available yet.")
+                else:
+                    st.caption(
+                        f"{body.get('sessions') or 0} sessions · {body.get('turns') or 0} questions · "
+                        f"chat cost ${body.get('cost_usd') or 0}"
+                    )
+                    rows = body.get("by_session") or []
+                    if rows:
+                        st.dataframe(rows, use_container_width=True, hide_index=True)
                     else:
-                        st.caption(
-                            f"{body.get('sessions') or 0} sessions · {body.get('turns') or 0} questions · "
-                            f"chat cost ${body.get('cost_usd') or 0}"
-                        )
-                        rows = body.get("by_session") or []
-                        if rows:
-                            st.dataframe(rows, use_container_width=True, hide_index=True)
-                        else:
-                            st.caption("No saved sessions for this id yet. Ask a question and open this again.")
-                except Exception as exc:
-                    st.caption(str(exc))
-    if "history" not in st.session_state:
-        st.session_state["history"] = []
-    votes = st.session_state.setdefault("feedback", {})
-    for turn in st.session_state["history"]:
-        with st.chat_message(turn["role"]):
-            st.markdown(turn["content"])
-            trace_id = turn.get("trace_id") or ""
-            if turn["role"] != "assistant" or not trace_id:
-                continue
-            current_vote = votes.get(trace_id)
-            if current_vote == "up":
-                st.caption("Marked useful.")
-            elif current_vote == "down":
-                st.caption("Marked not useful. A quality check runs on this answer in the background.")
-            else:
-                useful, not_useful, _rest = st.columns([1, 1.4, 4])
-                if useful.button("Useful", key=f"up-{trace_id}"):
-                    try:
-                        send_feedback(trace_id, "up")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(str(exc))
-                if not_useful.button("Not useful", key=f"down-{trace_id}"):
-                    try:
-                        send_feedback(trace_id, "down")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(str(exc))
-    question = st.chat_input("Ask about the loaded paper")
-    if question:
-        pdf_url = st.session_state.get("pdf_url")
-        st.session_state["history"].append({"role": "user", "content": question})
-        if not pdf_url:
-            st.session_state["history"].append({"role": "assistant", "content": "Load a PDF from the sidebar first."})
-        elif not current_user_id():
-            st.session_state["history"].append({
-                "role": "assistant",
-                "content": "Enter a user id in the sidebar first. The same id groups later days and other PDFs.",
-            })
-        else:
+                        st.caption("No saved sessions for this id yet. Ask a question and open this again.")
+            except Exception as exc:
+                st.caption(str(exc))
+        if "history" not in st.session_state:
+            st.session_state["history"] = []
+        votes = st.session_state.setdefault("feedback", {})
+        for turn in st.session_state["history"]:
+            with st.chat_message(turn["role"]):
+                st.markdown(turn["content"])
+                trace_id = turn.get("trace_id") or ""
+                if turn["role"] != "assistant" or not trace_id:
+                    continue
+                current_vote = votes.get(trace_id)
+                if current_vote == "up":
+                    st.caption("Marked useful.")
+                elif current_vote == "down":
+                    st.caption("Marked not useful. A quality check runs on this answer in the background.")
+                else:
+                    useful, not_useful, _rest = st.columns([1, 1.4, 4])
+                    if useful.button("Useful", key=f"up-{trace_id}"):
+                        try:
+                            send_feedback(trace_id, "up")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(str(exc))
+                    if not_useful.button("Not useful", key=f"down-{trace_id}"):
+                        try:
+                            send_feedback(trace_id, "down")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(str(exc))
+        question = st.chat_input("Ask about the loaded paper")
+        if question:
+            pdf_url = st.session_state.get("pdf_url")
+            st.session_state["history"].append({"role": "user", "content": question})
             prior = []
             messages = st.session_state["history"][:-1]
             for index in range(0, len(messages) - 1, 2):
@@ -579,34 +663,34 @@ with chat_tab:
                         st.session_state["card"] = result["evidence_card"]
                 except Exception as exc:
                     st.session_state["history"].append({"role": "assistant", "content": str(exc)})
-        st.rerun()
-    result = st.session_state.get("chat_result") or {}
-    citations = result.get("citations") or []
-    if citations:
-        st.markdown("**Citations**")
-        st.dataframe(
-            [{
-                "Chunk": item.get("chunk"),
-                "Role": (item.get("metadata") or {}).get("doc_role") or "main",
-                "File": (item.get("metadata") or {}).get("bundle_source") or "",
-                "Page": (item.get("metadata") or {}).get("page"),
-                "Section": (item.get("metadata") or {}).get("section_category"),
-            } for item in citations],
-            use_container_width=True,
-            hide_index=True,
-        )
-        pdf_url = st.session_state.get("pdf_url")
-        if pdf_url and st.button("Highlight these citations on the PDF"):
-            try:
-                painted = requests.post(
-                    f"{api_base()}/highlight",
-                    json={"pdf_url": pdf_url, "citations": citations},
-                    timeout=120,
-                )
-                painted.raise_for_status()
-                st.download_button("Download highlighted PDF", data=painted.content, file_name="highlighted.pdf", mime="application/pdf")
-            except Exception as exc:
-                st.error(str(exc))
+            st.rerun()
+        result = st.session_state.get("chat_result") or {}
+        citations = result.get("citations") or []
+        if citations:
+            st.markdown("**Citations**")
+            st.dataframe(
+                [{
+                    "Chunk": item.get("chunk"),
+                    "Role": (item.get("metadata") or {}).get("doc_role") or "main",
+                    "File": (item.get("metadata") or {}).get("bundle_source") or "",
+                    "Page": (item.get("metadata") or {}).get("page"),
+                    "Section": (item.get("metadata") or {}).get("section_category"),
+                } for item in citations],
+                use_container_width=True,
+                hide_index=True,
+            )
+            pdf_url = st.session_state.get("pdf_url")
+            if pdf_url and st.button("Highlight these citations on the PDF"):
+                try:
+                    painted = requests.post(
+                        f"{api_base()}/highlight",
+                        json={"pdf_url": pdf_url, "citations": citations},
+                        timeout=120,
+                    )
+                    painted.raise_for_status()
+                    st.download_button("Download highlighted PDF", data=painted.content, file_name="highlighted.pdf", mime="application/pdf")
+                except Exception as exc:
+                    st.error(str(exc))
 
 
 def build_matrix_citation(row: dict, selection_key: str):
