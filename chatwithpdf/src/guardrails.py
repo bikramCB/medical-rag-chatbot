@@ -74,6 +74,91 @@ def cited_chunk_indexes(answer: str, document_count: int) -> list[int]:
     return seen
 
 
+_OBVIOUS_INSIGHTS = re.compile(
+    r"^(?:what are |give me |list |show )?(?:the )?(?:key )?insights?"
+    r" (?:of|from|in) (?:this|the) (?:paper|document|pdf|study|article)$",
+    re.IGNORECASE,
+)
+_DEEPEN_ROLES = {"supplement", "protocol"}
+_TABLE_ELEMENTS = {"figure", "picture"}
+
+
+def history_needs_rewrite(formatted_history: str) -> bool:
+    """Follow-ups need a standalone question. The first turn already is one."""
+    return bool((formatted_history or "").strip())
+
+
+def obvious_tool(query: str) -> str | None:
+    """Route a fixed phrasing without a model call.
+
+    The YAML fast path is an exact string. This covers the same insights
+    request when the wording differs by a word or two.
+    """
+    text = " ".join((query or "").lower().split()).strip(" ?.!")
+    if _OBVIOUS_INSIGHTS.match(text):
+        return "insights"
+    return None
+
+
+def accept_rewritten_question(rewritten: str, original: str, max_chars: int = 800) -> str:
+    """Keep a one-line rewrite. Discard a rewrite that answered the question instead."""
+    text = (rewritten or "").strip()
+    original = (original or "").strip()
+    if not text:
+        return original
+    text = re.sub(
+        r"(?is)^(?:here is the rewritten question\s*:\s*|standalone question\s*:\s*|rewritten question\s*:\s*)",
+        "",
+        text,
+    ).strip()
+    first = text.splitlines()[0].strip()
+    limit = max(max_chars, len(original) * 3)
+    if not first or len(first) > limit:
+        return original
+    return first
+
+
+def indexes_to_deepen(documents, first_scores, extra_windows, margin: float = 8.0) -> list[int]:
+    """Chunks whose later windows can still change the cross-encoder shortlist.
+
+    extra_windows[i] is the number of passages after the first window.
+    Supplement and protocol chunks are always deepened, because those scores
+    decide which companion page is pinned. A table or figure may match on a
+    later row, so it is kept in a band twice as wide. Other chunks are
+    deepened only within `margin` of the best first-window score.
+    """
+    if margin < 0:
+        margin = 0.0
+    best = None
+    for score in first_scores or []:
+        if _finite(score) and (best is None or score > best):
+            best = score
+    chosen = []
+    docs = list(documents or [])
+    for index, doc in enumerate(docs):
+        try:
+            remaining = int(extra_windows[index])
+        except (TypeError, ValueError, IndexError):
+            remaining = 0
+        if remaining <= 0:
+            continue
+        meta = getattr(doc, "metadata", None) or {}
+        role = str(meta.get("doc_role") or "main").strip().lower()
+        element = str(meta.get("element_type") or "").strip().lower()
+        score = first_scores[index] if index < len(first_scores or []) else None
+        if role in _DEEPEN_ROLES:
+            chosen.append(index)
+            continue
+        if best is None or not _finite(score):
+            chosen.append(index)
+            continue
+        wide = ("table" in element) or element in _TABLE_ELEMENTS
+        band = margin * 2 if wide else margin
+        if (best - float(score)) <= band:
+            chosen.append(index)
+    return chosen
+
+
 def apply_rerank_margin(ranked, top_n: int, margin: float | None = None, min_keep: int = 2):
     """Drop the low-score tail after a cross-encoder, and always keep a few hits.
 

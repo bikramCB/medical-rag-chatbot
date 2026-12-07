@@ -229,28 +229,69 @@ def rerank_documents(query: str, documents: List[Document], top_n: int = 8, devi
         return documents[:top_n]
 
 
-def _rerank_loaded(query: str, documents: List[Document], top_n: int, device: str) -> List[Document]:
-    global _reranker
+def _configure_cpu_threads():
+    """Use a few CPU threads when the process did not choose a count itself."""
+    if os.getenv("OMP_NUM_THREADS", "").strip():
+        return
+    want = min(4, os.cpu_count() or 1)
+    if want <= 1:
+        return
+    try:
+        import torch
+        if torch.get_num_threads() < want:
+            torch.set_num_threads(want)
+    except Exception:
+        pass
+
+
+def _maybe_quantize_reranker(model, device: str):
+    """Int8 linear layers on CPU. The ranking is the same model with less compute.
+
+    RERANK_QUANTIZE=false keeps full precision. A failed conversion uses the
+    original weights.
+    """
+    if device != "cpu":
+        return model
+    flag = os.getenv("RERANK_QUANTIZE", "true").strip().lower()
+    if flag in ("0", "false", "no"):
+        return model
+    try:
+        import torch
+        quantized = torch.quantization.quantize_dynamic(
+            model, {torch.nn.Linear}, dtype=torch.qint8
+        )
+        print("Cross-encoder linear layers quantized to int8 for CPU.")
+        return quantized
+    except Exception as exc:
+        print(f"WARNING: int8 reranker quantization skipped ({exc}).")
+        return model
+
+
+def _rerank_batch_size() -> int:
+    try:
+        size = int(os.getenv("RERANK_BATCH", "16"))
+    except ValueError:
+        size = 16
+    return max(1, size)
+
+
+def _deepen_margin() -> float:
+    try:
+        margin = float(os.getenv("RERANK_DEEPEN_MARGIN", "8"))
+    except ValueError:
+        margin = 8.0
+    return margin if margin >= 0 else 0.0
+
+
+def _score_pairs(tokenizer, model, query: str, pairs, device: str, batch_size: int) -> List[float]:
     import torch
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-    if _reranker is None:
-        print(f"Loading cross-encoder {RERANKER_MODEL_NAME} on {device}...")
-        tokenizer = AutoTokenizer.from_pretrained(RERANKER_MODEL_NAME)
-        model = AutoModelForSequenceClassification.from_pretrained(RERANKER_MODEL_NAME)
-        model.to(device)
-        model.eval()
-        _reranker = (tokenizer, model)
-
-    tokenizer, model = _reranker
-    pairs = []
-    for doc_index, doc in enumerate(documents):
-        for passage in passages_for_rerank(doc):
-            pairs.append((doc_index, passage))
-    scores = [float("-inf")] * len(documents)
-    with torch.no_grad():
-        for start in range(0, len(pairs), 8):
-            batch = pairs[start:start + 8]
+    if not pairs:
+        return []
+    scored: List[float] = []
+    with torch.inference_mode():
+        for start in range(0, len(pairs), batch_size):
+            batch = pairs[start:start + batch_size]
             inputs = tokenizer(
                 [query] * len(batch),
                 [passage for _, passage in batch],
@@ -261,10 +302,52 @@ def _rerank_loaded(query: str, documents: List[Document], top_n: int, device: st
             )
             inputs = {key: value.to(device) for key, value in inputs.items()}
             logits = model(**inputs).logits.view(-1).float().cpu().tolist()
-            for (doc_index, _), score in zip(batch, logits):
-                if score > scores[doc_index]:
-                    scores[doc_index] = score
-    print(f"Cross-encoder scored {len(documents)} candidates across {len(pairs)} passages.")
+            scored.extend(float(score) for score in logits)
+    return scored
+
+
+def _rerank_loaded(query: str, documents: List[Document], top_n: int, device: str) -> List[Document]:
+    global _reranker
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    if _reranker is None:
+        print(f"Loading cross-encoder {RERANKER_MODEL_NAME} on {device}...")
+        _configure_cpu_threads()
+        tokenizer = AutoTokenizer.from_pretrained(RERANKER_MODEL_NAME)
+        model = AutoModelForSequenceClassification.from_pretrained(RERANKER_MODEL_NAME)
+        model.to(device)
+        model.eval()
+        model = _maybe_quantize_reranker(model, device)
+        _reranker = (tokenizer, model)
+
+    tokenizer, model = _reranker
+    passage_lists = [passages_for_rerank(doc) for doc in documents]
+    first_pairs = []
+    for doc_index, passages in enumerate(passage_lists):
+        first_pairs.append((doc_index, passages[0] if passages else ""))
+    batch_size = _rerank_batch_size()
+    first_logits = _score_pairs(tokenizer, model, query, first_pairs, device, batch_size)
+    scores = [float("-inf")] * len(documents)
+    for (doc_index, _), score in zip(first_pairs, first_logits):
+        scores[doc_index] = score
+
+    from guardrails import indexes_to_deepen
+    extra_counts = [max(0, len(passages) - 1) for passages in passage_lists]
+    deepen = indexes_to_deepen(documents, scores, extra_counts, margin=_deepen_margin())
+    later_pairs = []
+    for doc_index in deepen:
+        for passage in passage_lists[doc_index][1:]:
+            later_pairs.append((doc_index, passage))
+    later_logits = _score_pairs(tokenizer, model, query, later_pairs, device, batch_size)
+    for (doc_index, _), score in zip(later_pairs, later_logits):
+        if score > scores[doc_index]:
+            scores[doc_index] = score
+    scored_passages = len(first_pairs) + len(later_pairs)
+    possible = sum(len(passages) for passages in passage_lists)
+    print(
+        f"Cross-encoder scored {len(documents)} candidates across {scored_passages} "
+        f"of {possible} passages (deepened {len(deepen)})."
+    )
     # The margin below keeps the main-paper shortlist. Companion chunks are often
     # farther than that margin from the best article chunk, and the bundle pin
     # needs their scores or it can only guess from hybrid order.
