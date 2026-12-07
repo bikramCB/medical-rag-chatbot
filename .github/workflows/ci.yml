@@ -18,5 +18,5 @@ jobs:
         run: python -m compileall -q chatwithpdf/src eval
       - name: Test the scorecard interval checks
         run: |
-          pip install pytest
+          pip install pytest requests
           python -m pytest tests
