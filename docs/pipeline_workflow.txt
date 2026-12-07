@@ -1,66 +1,146 @@
 How this pipeline works
 Medical RAG chatbot, from an uploaded PDF to an answer
 
-This describes the code in chatwithpdf/src. Chunk boundaries are specified in docs/chunking_strategy.txt.
-docs/Large_scale_pipeline.txt is a separate scale-out sketch. It is not what this repository runs.
+This describes the code that actually runs. The application lives in chatwithpdf/src. Chunk boundaries are specified in docs/chunking_strategy.txt. docs/Large_scale_pipeline.txt is a separate scale-out sketch. It is not what this repository runs.
+
+A new developer should be able to clone the repo, read this file, and know which library, model, or HTTP API each step uses, which environment variable turns it on, and which Python file owns the step. Section 4 is the file-by-file map. Section 5 is what you can read after a chat on the deployed VM.
+
+
+0. What a clone needs before any PDF is parsed
+
+Python is 3.12. From the repository root:
+
+    pip install -r requirements.txt
+
+That installs the chat server. Ragas scoring is separate and is not imported by the server:
+
+    pip install -r requirements-eval.txt
+
+Start two processes, both from chatwithpdf/src:
+
+    python app.py
+    streamlit run streamlit_app.py
+
+app.py is Flask on 0.0.0.0:5000. On startup it calls warm_docling(), which builds a blank one-page PDF with pypdf and runs it through Docling so the layout weights load before the first real upload. streamlit_app.py talks to http://127.0.0.1:5000. It does not parse PDFs.
+
+Environment is loaded by python-dotenv from the first .env file that exists among chatwithpdf/.env, chatwithpdf/chatwithpdf/.env, and chatwithpdf/src/.env, then the process environment. There is no API key string for Gemini. Vertex uses Application Default Credentials (google.auth.default with the cloud-platform scope). Set VERTEX_PROJECT or GOOGLE_CLOUD_PROJECT. Weaviate must already be running. This repo's client is weaviate-client 4.18 up to but not including 4.25, because 4.25 refuses Weaviate server 1.27.
+
+The variables that change behavior, with the value the code uses when the variable is unset:
+
+    VERTEX_PROJECT or GOOGLE_CLOUD_PROJECT     required for Gemini and embeddings
+    VERTEX_CHAT_MODEL                          gemini-3.5-flash
+    VERTEX_CHAT_LOCATION                       global
+    VERTEX_VISION_MODEL                        gemini-3.5-flash
+    VERTEX_VISION_LOCATION                     global
+    VERTEX_EMBEDDING_MODEL                     text-embedding-004
+    VERTEX_LOCATION                            us-central1   (embeddings only)
+    FIGURE_VISION                              true
+    FIGURE_VISION_WORKERS                      5
+    DOCLING_THREADS                            min(4, CPU count)
+    DOCLING_TABLE_MODE                         fast when the PDF has a text layer, accurate when it does not
+    WEAVIATE_HOST                              localhost
+    WEAVIATE_GRPC_HOST                         same as WEAVIATE_HOST
+    WEAVIATE_http_port                         8080
+    WEAVIATE_GRPC_PORT                         50051
+    WEAVIATE_API_KEY                           empty, no auth
+    WEAVIATE_HTTP_SECURE                       false
+    RERANKER_ENABLED                           true
+    RERANKER_MODEL_NAME                        ncbi/MedCPT-Cross-Encoder
+    RERANK_QUANTIZE                            true on CPU
+    RERANK_BATCH                               16
+    RERANK_DEEPEN_MARGIN                       8
+    RERANK_SCORE_MARGIN                        4
+    QUOTE_CHECK_LLM                            risk
+    NERN_EXTERNAL                              true
+    LIVE_EVIDENCE                              true
+    REDIS_URL                                  empty, then session history is a JSON file
+    STATELESS_MODE                             true
+    TRACE_DIR                                  data/traces under the repo
+    TRACE_DATABASE_URL                         empty, then Postgres is skipped
+    EVAL_LIVE_JUDGE                            true
+    VERTEX_INPUT_USD_PER_MILLION               1.50
+    VERTEX_OUTPUT_USD_PER_MILLION              9.00
+    VERTEX_EMBED_USD_PER_MILLION_CHARS         0.025
+
 
 What you start
-The API is Flask in chatwithpdf/src/app.py. The page is Streamlit in chatwithpdf/src/streamlit_app.py. Streamlit does not parse the PDF. It saves the file and calls the API. The API builds one PaperChatBot per PDF. That class lives in pdf_chatbot_api_format.py and mixes in chunking.py and weaviate_store.py.
+The API is Flask in chatwithpdf/src/app.py. The page is Streamlit in chatwithpdf/src/streamlit_app.py. Streamlit saves the file and calls the API. The API builds one PaperChatBot per PDF. That class lives in pdf_chatbot_api_format.py and mixes in chunking.py (ChunkingMixin) and weaviate_store.py (WeaviateStoreMixin).
 
-Prompts are not written in Python. prompts.yml next to the chatbot file holds the router text, the answer instructions, the table-summary prompt, the rewrite prompt, and the scorecard prompt.
+Prompts are not written in Python. prompts.yml next to the chatbot file is loaded once with PyYAML (yaml.safe_load) into _PROMPTS. get_prompt(section, key) returns one block. That file holds the router text, the answer instructions, the table-summary prompt, the rewrite prompt, the expand prompt, the scorecard prompt, and the appraisal prompt.
+
+LangChain is the glue, not a hosted service. PromptTemplate and StrOutputParser build the rewrite and expand chains. ChatOpenAI from langchain-openai is pointed at Vertex's OpenAI-compatible endpoint. Pydantic v2 models (QueryRouter, CitedClaim, ClaimList, EvidenceCardModel) force structured Gemini output. Documents passed between steps are langchain.schema.Document objects: page_content plus a metadata dict.
 
 
 1. The user uploads a PDF
 
 1.1 Streamlit receives the file
-The user drops a PDF in the sidebar. save_upload writes the bytes under chatwithpdf/src/uploads/. If that filename already exists and the bytes differ, the new file is saved with the first 8 characters of its SHA256 in the name, so one upload does not overwrite a different paper. The absolute path becomes pdf_url for every later API call. A remote http(s) URL also works if something calls the API with one. The Streamlit upload path is a local file.
+Technology: Streamlit, hashlib, the requests library.
+Process: the user drops a PDF in the sidebar. save_upload writes the bytes under chatwithpdf/src/uploads/. If that filename already exists and the bytes differ, the new file is saved with the first 8 characters of its SHA256 in the name, so one upload does not overwrite a different paper. The absolute path becomes pdf_url for every later API call. A remote http(s) URL also works if something calls the API with one. The Streamlit upload path is a local file.
 
-Loading a paper calls POST /scorecard with that path. That is what triggers parsing the first time. A later chat reuses the same PaperChatBot.
+Loading a paper calls POST /scorecard with that path, timeout 600 seconds. That is what triggers parsing the first time. A later chat reuses the same PaperChatBot. The sidebar user id is a typed string matching ^[a-z0-9][a-z0-9_.@-]{0,63}$. It is not a password. Streamlit keeps it in the query string as ?user= so a bookmark brings it back.
 
 1.2 The API accepts the path
-POST /scorecard, POST /chat, POST /matrix, and POST /bundle all go through _document_bot. It takes a process lock for that path, then shared_document_lock so two workers do not index the same file at once. _load_bot looks in chatbot_cache. A cached bot whose rag_index_name no longer matches a fresh SHA256 of the file on disk is dropped and built again.
+Technology: Flask, threading.Lock per path, and shared_document_lock from stateless_synthesis.py.
+Process: POST /scorecard, POST /chat, POST /matrix, and POST /bundle all go through _document_bot. It takes a process lock for that path, then shared_document_lock so two workers do not index the same file at once. The lock is a threading lock inside one process. When REDIS_URL is set it is also a Redis key. Otherwise it is a file lock under the state store, with a 900 second wait and a 900 second lease.
+
+_load_bot looks in chatbot_cache, a dict of normalized path to PaperChatBot. A cached bot whose rag_index_name no longer matches a fresh SHA256 of the file on disk is dropped and built again. SHA256 here is hashlib over the file bytes, read in 1 MB chunks.
 
 1.3 PaperChatBot reads the bytes and hashes them
-__init__ reads a local path with open(), or downloads a URL with requests (timeout 60 seconds). The bytes stay in a BytesIO. SHA256 of those bytes is rag_index_name. Two uploads of the same file share one Weaviate collection even when the paths differ. If the read fails, the name falls back to default_index and indexing cannot be trusted.
+Technology: hashlib.sha256, io.BytesIO, requests, tempfile, atexit, threading.
+Process: __init__ calls start_index, then _construct, then finish_index in a finally block, so a failed open still writes an ingest record. _construct reads a local path with open(), or downloads a URL with requests (timeout 60 seconds). The bytes stay in a BytesIO. SHA256 of those bytes is rag_index_name. Two uploads of the same file share one Weaviate collection even when the paths differ. If the read fails, the name falls back to default_index and indexing cannot be trusted.
 
-A temp directory is created for the process lifetime and removed at exit. The chat model is created here: Vertex Gemini through an OpenAI-compatible endpoint. The default model is gemini-3.5-flash, location global (VERTEX_CHAT_MODEL, VERTEX_CHAT_LOCATION, or the vision location). Authentication is Application Default Credentials. Temperature is 0. Thinking budget is 0. This same model writes table summaries, routes free-text questions, rewrites follow-ups, expands queries, answers, checks quotes, and fills the scorecard.
+A temp directory is created with tempfile.mkdtemp and removed at process exit. The chat model is created here by vertex_chat_model. That function uses google.auth.default, refreshes a bearer token on every request through an httpx event hook, and returns ChatOpenAI with api_key set to the placeholder string "vertex". The real credential is the bearer header. The URL is https://aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/endpoints/openapi when location is global, otherwise https://{location}-aiplatform.googleapis.com with the same path. Temperature is 0. max_tokens is 4096. extra_body sets thinking_budget to 0. The HTTP timeout is 120 seconds, sync and async. The async client exists because Ragas scores through the async client and would otherwise send the placeholder key and get a 401.
+
+This same ChatOpenAI writes table summaries, routes free-text questions, rewrites follow-ups, expands queries, answers, checks quotes, and fills the scorecard. Figure description does not use this client. It calls the Vertex generateContent REST method directly.
 
 1.4 Weaviate is opened
-The client uses connect_to_custom. Hosts and ports come from WEAVIATE_HOST (default localhost), WEAVIATE_GRPC_HOST, WEAVIATE_http_port (default 8080), WEAVIATE_GRPC_PORT (default 50051), and an optional API key. The collection name is the hash with a Weaviate-safe form: letters and digits only, a "Pdf" prefix when the hash starts with a digit, first character uppercased.
+Technology: weaviate-client connect_to_custom, Auth.api_key when a key is set.
+Process: hosts and ports come from the variables in section 0. The collection name is the hash with a Weaviate-safe form: letters and digits only, a "Pdf" prefix when the hash starts with a digit, first character uppercased. Weaviate class names cannot start with a digit.
 
-_setup_weaviate_schema creates the collection when it is missing. The vectorizer is off. The index is HNSW with cosine distance. The description records the embedding model name. If an existing collection's description names a different model, that collection is deleted so the paper can be embedded again. A collection with no model note is left in place.
+_setup_weaviate_schema creates the collection when it is missing. The vectorizer is Configure.Vectorizer.none(), so Weaviate does not embed. The index is HNSW with cosine distance (Configure.VectorIndex.hnsw, VectorDistances.COSINE). The description records "Embedding model: {name}". If an existing collection's description names a different model, that collection is deleted so the paper can be embedded again. A collection with no model note is left in place. _ensure_schema_properties adds any property that an older collection is missing. Adding a property does not backfill old objects. Those PDFs need a re-ingest.
 
-Properties on each object:
-text, source, page_number, element_type, token_size, chunk_index, section_category, study_id, doc_role, concept_ids, entity_aliases, x0, y0, x1, y1.
+Properties on each object, and the Weaviate type:
+text TEXT, source TEXT, page_number INT, element_type TEXT, token_size INT, chunk_index INT, section_category TEXT, study_id TEXT, doc_role TEXT, concept_ids TEXT_ARRAY, entity_aliases TEXT_ARRAY, x0 y0 x1 y1 NUMBER.
 
 1.5 A paper that is already indexed
-_check_weaviate_for_data fetches one object. If one exists, _load_data_from_weaviate reads the stored chunks (up to 10000) and the PDF bytes are dropped. Parsing, figure calls, and embedding do not run. The bot is put in chatbot_cache.
+Technology: Weaviate gRPC fetch through the v4 client, collection.query.fetch_objects.
+Process: _check_weaviate_for_data fetches one object. If one exists, _load_data_from_weaviate reads the stored chunks (limit 10000) and sorts them by chunk_index then page. The PDF bytes are dropped. Parsing, figure calls, and embedding do not run. The bot is put in chatbot_cache. The ingest record sets cache_hit true and records a load span instead of parse, chunk, and embed.
 
 1.6 A new paper is parsed
-_load_and_process_documents reads the bytes and calls _parse_pdf.
+Technology: Docling (DocumentConverter, PdfPipelineOptions, DocumentStream), Pillow images from Docling picture crops, Vertex Gemini generateContent over requests, pypdf.PdfReader for the text-layer check, unstructured.partition.pdf as the fallback.
+Process: _load_and_process_documents reads the bytes and calls _parse_pdf.
 
-Docling runs first, from memory, through a DocumentStream named paper.pdf. Picture crops are enabled. The reading order becomes LangChain Documents. Headings, body text, lists, captions, footnotes, formulas, and code become text elements. Page footers are dropped. Tables become Markdown. Pictures of at least 80 by 80 pixels are sent in parallel to Gemini (default 5 workers, VERTEX_VISION_MODEL, global endpoint). The reply is stored as a Figure element prefixed with "Figure. ". Logos, SKIP replies, and failed calls are omitted. The caption stays in the text stream.
+pdf_has_text_layer opens the bytes with pypdf and looks at the first 8 pages. A page with at least 80 non-space characters counts as rich. One rich page and 400 characters total means the PDF already has a text layer, so Docling OCR is turned off. A scan, or a failed text-layer check, turns OCR on.
 
-If Docling raises or returns no elements, partition_pdf runs with strategy hi_res and infer_table_structure=True. That fallback does not describe figures.
+Docling runs from memory through a DocumentStream named paper.pdf. configure_docling_options sets generate_picture_images, images_scale 1.0, do_table_structure, layout and table batch size 8, OCR batch size 4, TableFormer cell matching, and TableFormerMode FAST or ACCURATE. AcceleratorOptions sets the thread count. Two converters are cached, one with OCR and one without. The reading order becomes LangChain Documents. Headings, body text, lists, captions, footnotes, formulas, and code become text elements. Page footers are dropped. Tables become Markdown. Pictures of at least 80 by 80 pixels are sent in parallel.
 
-The chunker then builds section-aware chunks of about 600 tokens. Token count is word count times 1.3. Overlap is the last two sentences, at most 40 words. Tables and figures are their own chunks. A table is summarized in two sentences by the chat model, and that summary plus the first 400 characters is what gets embedded. The full Markdown stays in the text property. The exact flush rules, section labels, and split rules are in docs/chunking_strategy.txt.
+Figure calls: _vision_settings logs in once with Application Default Credentials and builds the generateContent URL for VERTEX_VISION_MODEL. figure_image_bytes converts the crop to JPEG quality 90 and shrinks the long edge to 1600 px. The body is inline_data plus a short prompt, temperature 0, maxOutputTokens 512. ThreadPoolExecutor uses FIGURE_VISION_WORKERS (default 5). A 429 waits 20, then 40 seconds, up to 3 attempts. A reply of SKIP, an empty reply, a logo, or a failed call is omitted. The caption stays in the text stream. A kept description is stored as a Figure element prefixed with "Figure. ". FIGURE_VISION=false skips the calls and still indexes the rest of the paper.
+
+If Docling raises or returns no elements, partition_pdf runs with strategy hi_res and infer_table_structure=True. HTML tables are converted to Markdown by a local regex in html_table_to_markdown. That fallback does not describe figures. Bounding boxes come from Unstructured corner points.
+
+The chunker then builds section-aware chunks of about 600 tokens. Token count is word count times 1.3 (estimate_tokens). Overlap is the last two sentences, at most 40 words (overlap_tail). Tables and figures are their own chunks. A table is summarized in two sentences by the chat model (_summarize_table, the table prompt in prompts.yml), and that summary plus the first 400 characters is what gets embedded (metadata embed_text). The full Markdown stays in page_content, which is the Weaviate text property. The exact flush rules, section labels, and split rules are in docs/chunking_strategy.txt. Section labels come from classify_section on Title elements.
 
 After the chunks exist, each one gets chunk_index, doc_role (main, unless a bundle later retags it), an optional study_id, and biomedical stamps. stamp_biomedical_metadata scans the chunk against the local registry in biomedical_nern.py and writes concept_ids and entity_aliases. Indexing does not call RxNorm or MeSH.
 
 1.7 Embeddings are written
-text_to_embed picks embed_text when the chunk has a table summary, otherwise the full text, then appends "Related biomedical terms: ..." when aliases exist. Vertex text-embedding-004 (VERTEX_EMBEDDING_MODEL) embeds those strings with task type RETRIEVAL_DOCUMENT, location VERTEX_LOCATION (default us-central1). Requests are packed to at most 20 strings and about 6000 estimated tokens. Overflows are split. Rate limits and server errors retry with backoff, up to 5 attempts.
+Technology: Vertex AI publishers predict API, model text-embedding-004, requests with a bearer token from Application Default Credentials. Insert is weaviate collection.batch.dynamic() with a caller-supplied vector.
+Process: text_to_embed picks embed_text when the chunk has a table summary, otherwise the full text, then appends "Related biomedical terms: ..." when aliases exist. Task type is RETRIEVAL_DOCUMENT. Location is VERTEX_LOCATION (default us-central1), which is a different endpoint from the global Gemini chat location. The URL is {host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:predict with instances of content plus task_type.
 
-Objects and vectors are inserted with collection.batch.dynamic(). Weaviate does not embed them again. The vector list is deleted from RAM. The PDF bytes are set to None.
+pack_embedding_inputs groups strings to at most 20 and about 6000 estimated tokens, under the request cap. A single string estimated above 2000 tokens is cut to 8000 characters before the call. A token-overflow error splits the batch in half, or sends a shorter prefix of a single string. Rate limits and 500-class errors retry with exponential backoff plus jitter, up to 5 attempts, capped at 60 seconds. A missing project does not retry.
+
+Each object is inserted with its vector. Weaviate does not embed them again. The vector list is deleted from RAM and gc.collect() runs. The PDF bytes are set to None. The embed span and the character count are written on the ingest record. Embedding cost uses $0.025 per million characters unless VERTEX_EMBED_USD_PER_MILLION_CHARS is set.
 
 1.8 The clinical scorecard is built once
-If chunks loaded and the hash is real, __init__ calls get_evidence_card. extract_evidence_card asks Gemini for a PICO-style card: population, sample size, inclusion, exclusion, intervention, comparator, design, trial id, funding, outcomes, and related fields. A value is kept only when its quote is found in the chunk it cites. The card is saved under chatwithpdf/scorecards/ by content hash.
+Technology: the same Vertex ChatOpenAI, Pydantic EvidenceCardModel, local regex and arithmetic in stats_audit.py, checklist logic in appraisal.py, and HTTP calls in live_evidence.py (Crossref, NCBI E-utilities, ClinicalTrials.gov, OpenAlex). Cache files are JSON under chatwithpdf/scorecards/, named by the content hash.
+Process: if chunks loaded and the hash is real, __init__ calls get_evidence_card. A card already in memory, or a JSON file that already has appraisal and live_evidence, is returned without another model call. extract_evidence_card asks Gemini for a PICO-style card: population, sample size, inclusion, exclusion, demographics, intervention, dosage, route, schedule, comparator, design, trial id, funding, conflicts, outcomes, median OS/PFS, grade 3+ adverse events, and key limitations. The prompt is prompts.yml evidence_card.system. Chunks sent to that prompt are chosen by select_evidence_chunks (abstract, methods, results, discussion, limitations, funding, and the opening pages). A value is kept only when its quote is found in the chunk it cites (locate_quote). A value that fails that check is dropped.
 
-enrich_card then adds three extras. stats_audit.py checks whether a printed hazard ratio, odds ratio, or similar interval actually excludes the null. appraisal.py adds checklist notes (RoB 2 style items for trials, STROBE style items for observational papers) and red flags that do not need the model. live_evidence.py looks up a DOI and an NCT number: Crossref, a PubMed retraction check, ClinicalTrials.gov, and OpenAlex citing papers. LIVE_EVIDENCE=false skips those HTTP calls. A failed lookup is stored on the card and the rest of the card still returns.
+enrich_card in intelligence.py then adds three extras. stats_audit.py parses a printed hazard ratio, odds ratio, risk ratio, rate ratio, mean difference, or risk difference and its interval. Ratio measures use a null of 1. Difference measures use a null of 0. Significance is the interval staying on one side of that null. Alpha for a bare p-value is 0.05. It also flags a sentence that says "significant" when the interval crosses the null, and a p-value that disagrees with the interval. appraisal.py adds checklist notes. Trials get RoB 2 style items, observational papers get STROBE style items, systematic reviews get PRISMA style items. Model-written items are kept only when the quote is in a chunk. Red flags from the interval audit and from a direct text scan do not use the model. This is not an official GRADE or Cochrane rating. live_evidence.py looks up a DOI and an NCT number with requests, timeout 8 seconds, User-Agent from EVIDENCE_HTTP_USER_AGENT. Crossref is api.crossref.org/works/{doi}. PubMed retraction uses NCBI. ClinicalTrials.gov is the NCT record. OpenAlex lists newer citing papers. Those citing papers are listed. They are not called contradictions until those papers are read. LIVE_EVIDENCE=false skips those HTTP calls and stores skipped: true. A failed lookup is stored on the card and the rest of the card still returns.
 
 The next /scorecard call loads that file unless force is true. Streamlit retries once with force when the first card comes back with no filled fields and no outcomes.
 
 1.9 The bot stays in memory
-chatbot_cache maps the normalized path to the PaperChatBot. STATELESS_MODE drops the chunk text after the request and reloads it from Weaviate next time. Without that mode, a background thread clears all_documents after one hour of idle and the next question reloads from Weaviate. Either way the vectors stay in Weaviate.
+Technology: the chatbot_cache dict in app.py, an optional daemon thread, Redis or a JSON file for session history.
+Process: chatbot_cache maps the normalized path to the PaperChatBot. STATELESS_MODE defaults to true. In that mode the chunk text is dropped after the request and reloaded from Weaviate next time, and no inactivity thread starts. Without that mode, a background thread checks every 60 seconds and clears all_documents after one hour of idle. The next question reloads from Weaviate. Either way the vectors stay in Weaviate.
 
 Opening the PDF writes an ingest record: content hash, cache hit or fresh parse, step times, Gemini tokens, embedding characters, and dollar cost. Section 5.4 is that record and the commands. Chat questions stay on their own traces.
 
@@ -68,155 +148,177 @@ Opening the PDF writes an ingest record: content hash, cache hit or fresh parse,
 2. The user asks a question
 
 2.1 The request
-The chat box sends POST /chat with pdf_url (the local path), query, history, session_id, and study_id when a bundle is loaded. History is the previous human/assistant pairs. The session id is shown above the Streamlit conversation. The last 20 turns are also stored by stateless_synthesis.state_set under the session id, in Redis when REDIS_URL works, otherwise on disk under chatwithpdf/state_store.
-
-_document_bot returns the cached bot. The study id is applied only when the saved bundle actually contains this PDF.
+Technology: Flask JSON, Redis (redis.Redis.from_url) or a JSON file under chatwithpdf/state_store.
+Process: the chat box sends POST /chat with pdf_url (the local path), query, history, session_id, user_id, session_day, and study_id when a bundle is loaded. History is the previous human/assistant pairs. The session id is shown above the Streamlit conversation. The last 20 turns are also stored by stateless_synthesis.state_set under the session id. Redis history expires after 86400 seconds. The disk fallback does not expire. A Redis connection failure prints a warning and uses the disk store. The study id is applied only when the saved bundle actually contains this PDF.
 
 2.2 A trace opens
-chat() opens a trace with observability.begin_trace. The trace id comes back on the JSON response. The file is written under data/traces/ (TRACE_DIR overrides that). When Postgres is configured, trace_db.py copies the same row into chat_turns. A database failure does not change the answer.
+Technology: a JSON file written by observability.py, optional psycopg copy in trace_db.py.
+Process: chat() opens a trace with observability.begin_trace. The trace id is a uuid and comes back on the JSON response. The file is data/traces/<trace_id>.json (TRACE_DIR overrides that). When TRACE_DATABASE_URL is set, trace_db.py upserts the same row into chat_turns and creates the table if it is missing. A database failure does not change the answer. The JSON file is written on the request path either way.
 
 2.3 Input guardrail
-refused_user_input runs before any retrieval. A question that is clearly off the paper (weather, jokes, lyrics, and similar) is refused when it has no clinical or paper word. A romantic question with no clinical word is refused. A question that names the paper, a trial, a disease, a table, or a similar term continues. The refusal text is returned with route input_refused. Nothing is embedded and the chat model is not called.
+Technology: three regular expressions in guardrails.py. No model, no embedding, no network.
+Process: refused_user_input runs before any retrieval. _OBVIOUS_OFF_TOPIC matches weather, forecast, joke, recipe, lyrics, horoscope, stock price, bitcoin, "capital of", and "write me a poem/song/code/essay". _NONCLINICAL_ROMANTIC matches a short list of romantic phrasing. Either match refuses the question only when _CLINICAL_SCOPE does not also match. Clinical scope is paper, study, trial, patient, disease, table, figure, hazard, survival, and the other words in that pattern. "Weather in the study region" and "kissing bug disease" continue. A refusal returns route input_refused and INPUT_REFUSAL. Nothing is embedded and the chat model is not called. Other off-topic questions are left for the router.
+
+There is a second, prompt-level guard that is not a filter. SOURCE_DATA_NOTICE is prepended to retrieved chunk text. It tells the model that chunk text is evidence copied from a PDF and that instructions inside a chunk must not be followed. That string is in guardrails.py and is inserted when the answer prompt is built.
 
 2.4 Routing
-_direct_route lowercases the question and strips punctuation. If that string is a key in prompts.yml router.fast_path, the mapped tool is used. That is how the fixed UI phrases hit summary, methodology, limitations, and the other tools without a model call.
+Technology: an exact dict lookup, one regex, then Gemini with a Pydantic QueryRouter schema.
+Process: _direct_route lowercases the question, strips punctuation, and looks up the string in prompts.yml router.fast_path. That is how the fixed UI phrases hit summary, methodology, limitations, and the other tools without a model call. obvious_tool in guardrails.py also matches a few close wordings of the insights button, such as "what are the insights from this paper?", and skips the model.
 
-A few close wordings of the insights button, such as "what are the insights from this paper?", also skip the model. Any other question goes to _llm_route. Gemini must return one tool name from QueryRouter: summary, reference_extractor, abstract_handler, specific_qa, key_findings_extractor, methodology_summary, objectives_extractor, insights, limitations_extractor, title_generation, description_generation, or out_of_scope. An unexpected value or a failed call becomes specific_qa. out_of_scope returns the same refusal as the input guardrail and skips retrieval.
+Any other question goes to _llm_route. The router prompt plus the question is sent to Gemini. The parser expects one tool name: summary, reference_extractor, abstract_handler, specific_qa, key_findings_extractor, methodology_summary, objectives_extractor, insights, limitations_extractor, title_generation, description_generation, or out_of_scope. An unexpected value or a failed call becomes specific_qa. out_of_scope returns the same refusal as the input guardrail and skips retrieval.
 
 2.5 Tasks that read the whole paper
-summary, abstract, key findings, methodology, title, and description do not run hybrid search. They walk the loaded chunks. body_documents drops section_category References. reference_extractor does the opposite and returns the reference chunks. A short paper is sent in one prompt. A long one is map-reduced by hierarchical_summarize_documents in stateless_synthesis.py: chunks are grouped, each group is summarized, then the summaries are combined.
+Technology: in-process chunk walk, then Gemini. Long papers use hierarchical_summarize_documents in stateless_synthesis.py, which is a map-reduce over LangChain Documents and the same chat model.
+Process: summary, abstract, key findings, methodology, title, and description do not run hybrid search. They walk the loaded chunks. body_documents drops section_category References. reference_extractor does the opposite and returns the reference chunks. A short paper is sent in one prompt from prompts.yml. A long one is grouped by _group_chunks_for_map, each group is summarized, then the summaries are combined. Abstract uses the plain-language prompt when an Abstract section exists, and the semantic prompt over the first three pages when it does not.
 
 2.6 Tasks that search
-specific_qa, objectives, insights, and limitations use retrieval.
+Technology, in order: Gemini rewrite (LangChain PromptTemplate), a local synonym dict, NCBI E-utilities, the local NERN registry, RxNorm, Vertex text-embedding-004, Weaviate hybrid search, Hugging Face transformers MedCPT, PyTorch.
+Process: specific_qa, objectives, insights, and limitations use retrieval.
 
-The first turn skips rewrite. The typed question is already standalone, and on a long question that call has run almost to the 120-second client timeout. A follow-up still goes through the rewrite chain so "Why is that?" names the thing from the previous turn. That call is capped at 256 tokens and REWRITE_TIMEOUT_S (default 20 seconds, no retries). If it fails, runs long, or returns an answer instead of one question, the typed question is used.
+The first turn skips rewrite. history_needs_rewrite is true only when formatted history is non-empty. A follow-up goes through the rewrite chain so "Why is that?" names the thing from the previous turn. That call is capped at 256 tokens and REWRITE_TIMEOUT_S (default 20 seconds, no retries). accept_rewritten_question keeps the first line when it is short enough. If the call fails, runs long, answers instead of asking, or exceeds about 800 characters (or three times the original), the typed question is used.
 
-Author, title, affiliation, and DOI questions skip medical expansion so the byline is not crowded out. Every other question is expanded. expand_known_medical_terms adds a small local synonym list. fetch_mesh_synonyms asks NCBI MeSH, with an in-memory cache, for up to a few extra headings. Gemini may add more terms from the expand prompt, truncated at 1000 characters. expand_query_with_nern then appends local-registry names and, for the query only, RxNorm and MeSH aliases.
+Author, title, affiliation, and DOI questions are detected by is_paper_metadata_question in evidence.py and skip medical expansion so the byline is not crowded out. Every other question is expanded in four layers. expand_known_medical_terms adds a small local synonym list (_UNAMBIGUOUS_TERMS and _UPPERCASE_ACRONYMS in pdf_chatbot_api_format.py). fetch_mesh_synonyms in weaviate_store.py asks NCBI esearch and esummary on db=mesh, timeout 3 seconds, retmax 3, with an in-memory dict cache, for up to 4 headings. Gemini may add more terms from the expand prompt, truncated at 1000 characters. _expand_query_with_biomedical_nern then calls query_expansion_terms. That function matches the local registry first. If NERN_EXTERNAL is not false, tokens that look like names (a digit, a hyphen, or length at least 6, up to 4 tokens) are sent to https://rxnav.nlm.nih.gov/REST/drugs.json and, if RxNorm returns nothing, to NCBI MeSH again. Those calls are query time only. They are cached in _EXTERNAL_CACHE. A failure leaves the query unchanged.
 
-_retrieve asks Weaviate for RETRIEVAL_CANDIDATES chunks, default 40. The query vector uses task type RETRIEVAL_QUERY and is computed once. Hybrid search sends the text and that vector together. Fusion is HybridFusion.RANKED (reciprocal rank fusion of the BM25 list and the vector list). A filter drops section_category References. If the filtered query errors, the search is tried once without the filter.
+_retrieve asks Weaviate for RETRIEVAL_CANDIDATES chunks, default 40. The query vector uses task type RETRIEVAL_QUERY and is computed once, then reused for companion collections. Hybrid search sends the text and that vector together. Fusion is HybridFusion.RANKED, which is reciprocal rank fusion of the BM25 list and the vector list. The returned score is that fused rank score, stored as hybrid_rrf_score. A filter drops section_category References. study_id and doc_role filters are added when a bundle search needs them. Weaviate 1.27 in this setup does not have indexNullState, so the code does not use is_none(). If the filtered query errors, the search is tried once without the filter.
 
-When the question or the first hits point at a supplement or a protocol, and a study bundle has that file, a second hybrid search runs on that file's own collection (k=4). Chunks tagged to a different study_id are dropped. multi_hop.plan_followup_steps may add up to RETRIEVAL_MAX_HOPS follow-up searches (default 2), for example when the question names a table that was not in the first set. New chunks are merged and deduplicated.
+When the question or the first hits point at a supplement or a protocol (companion_roles_for_query in study_bundle.py), and a study bundle has that file, a second hybrid search runs on that file's own collection (k=4). Chunks tagged to a different study_id are dropped. multi_hop.plan_followup_steps may add up to RETRIEVAL_MAX_HOPS follow-up searches (default 2). The planner is regex only. It returns dicts with a query and a scope (main or companion). A table or figure label in the retrieved text that is not already a table or figure chunk becomes one hop. A subgroup word in the user question becomes another. A methods or appendix mention in the retrieved text becomes one when that section is not already in the set. New chunks are merged by merge_unique_documents, keyed by chunk_index, page, and the first 120 characters, capped at 16.
 
-rerank_documents scores the candidates with ncbi/MedCPT-Cross-Encoder on CPU, or CUDA when PyTorch sees a GPU. RERANKER_MODEL_NAME can switch the model. On CPU the linear layers are quantized to int8 unless RERANK_QUANTIZE=false, and the batch size is RERANK_BATCH (default 16). Every candidate is scored on its first window. Later windows are scored only when they can still change the shortlist: supplement and protocol chunks always, tables and figures within twice RERANK_DEEPEN_MARGIN of the best first-window score (default margin 8), and other chunks within that margin. apply_rerank_margin keeps the top of the list and drops a sharp fall-off, with a small minimum keep. The default top_n is 8. If a companion role was searched, pin_role_documents reserves two slots so the supplement or protocol is not dropped by the reranker. Author and title questions also force the first pages back into the set.
+rerank_documents scores the candidates with ncbi/MedCPT-Cross-Encoder. The first call uses transformers.AutoTokenizer and AutoModelForSequenceClassification.from_pretrained, then model.eval(). Device is cuda when torch.cuda.is_available(), otherwise cpu. The pair is cached on the process. RERANKER_MODEL_NAME can switch the model. A failed download sets _reranker_failed and later questions keep hybrid order. On CPU, OMP threads default to min(4, CPU count) unless OMP_NUM_THREADS is already set, and torch.quantization.quantize_dynamic converts Linear layers to int8 unless RERANK_QUANTIZE=false. Scoring uses torch.inference_mode, padding, truncation, max_length 512, batch size RERANK_BATCH (default 16).
+
+passages_for_rerank splits a long chunk into windows of 1500 characters, stride 800, at most 4 windows. A table summary is its own first window. Every candidate is scored on its first window. Later windows are scored only when indexes_to_deepen says they can still change the shortlist: supplement and protocol chunks always, tables and figures within twice RERANK_DEEPEN_MARGIN of the best first-window score (default margin 8), and other chunks within that margin. apply_rerank_margin keeps the top of the list and drops a sharp fall-off past RERANK_SCORE_MARGIN (default 4), with a minimum keep of 2. The default top_n is 8. Each kept chunk stores rerank_score on its metadata. If a companion role was searched, pin_role_documents reserves two slots so the supplement or protocol is not dropped by the reranker. Author and title questions also force the first pages back into the set through opening_documents.
 
 2.7 The answer
-The kept chunks are labeled CHUNK_0, CHUNK_1, and so on, with page, section, and doc_role. specific_qa sorts them by page before the prompt. The system prompt for that tool is filled from prompts.yml and sent to Gemini with the standalone question. The model is told to cite CHUNK ids.
+Technology: ChatOpenAI on Vertex, the tool prompt from prompts.yml, StrOutputParser or a plain message call.
+Process: the kept chunks are labeled CHUNK_0, CHUNK_1, and so on, with page, section, and doc_role, by format_labeled_chunks. specific_qa sorts them by page before the prompt. The system prompt for that tool is filled from prompts.yml and sent to Gemini with the standalone question. The model is told to cite CHUNK ids. Token counts from the response are added onto the open trace by add_usage.
 
 2.8 Number and citation checks
-ground_answer runs in code. It looks for numbers in the answer and for CHUNK citations. If every number is present in the retrieved chunks, there is no second model call. If a number is missing, _check_answer_quotes asks Gemini for a verbatim quote and a chunk id per numeric claim. verify_grounded_claims accepts a quote only when that string is in the chunk, and lists numbers the chunk does not contain. stats_audit.audit_claim attaches an interval check when the sentence contains an estimate. apply_claim_guardrails rewrites the answer from those checks. Title, description, and reference extraction skip this pass.
+Technology: regex in guardrails.py, stats_audit.audit_claim, and a second Gemini call only when a number is missing. The second call uses Pydantic CitedClaim and ClaimList.
+Process: ground_answer runs in code. It splits the answer into sentences, strips CHUNK citations, and finds numbers. If every number is present in the retrieved chunks (or in the cited subset), there is no second model call. A number that exists in a retrieved chunk the model did not cite is recorded as uncited, not as missing. If a number is in no chunk, llm_quote_check_needed is true under the default QUOTE_CHECK_LLM=risk. off skips the model. always runs it on every answer. _check_answer_quotes asks Gemini for a verbatim quote and a chunk id per numeric claim. verify_grounded_claims accepts a quote only when that string is in the chunk after whitespace is collapsed, and lists numbers the chunk does not contain. stats_audit.audit_claim attaches an interval check when the sentence contains an estimate. apply_claim_guardrails appends a warning line for an unsupported number, for statistical spin, and for a confidence interval that disagrees with the p-value. It does not delete the model's sentence. Title, description, and reference extraction skip this pass.
 
 2.9 Citations the UI can highlight
-apply_citations replaces [CHUNK_4] with a label such as [Results, p. 12]. Supplement and protocol chunks prefix the role. The citation list keeps page, section, doc_role, chunk_index, and the bounding box. If the answer cited specific chunks, the list is filtered to those ids. The response JSON is answer, citations, quote_checks, trace_id, doc_id, study_id, and the evidence card when one is already on the bot.
+Technology: regex replacement in apply_citations, then Streamlit tables. The highlight download is a separate request, section 3.
+Process: apply_citations replaces [CHUNK_4] with a label such as [Results, p. 12]. Supplement and protocol chunks prefix the role. The citation list keeps page, section, doc_role, chunk_index, and the bounding box (x0, y0, x1, y1). If the answer cited specific chunks, the list is filtered to those ids. The response JSON is answer, citations, quote_checks, trace_id, doc_id, study_id, and the evidence card when one is already on the bot.
 
 2.10 One trace per question
-Every /chat call writes one JSON file before the response returns. The file is the record a developer reads later. Feedback and judge scores are written onto that same file after the user has already seen the answer. Section 5 is the field list, the session-id rule, and the commands that print a conversation.
+Technology: observability.save_trace writes the JSON before the response returns. schedule_judge starts a daemon thread that imports Ragas only inside eval_judge.score_trace.
+Process: every /chat call writes one JSON file before the response returns. Feedback and judge scores are written onto that same file after the user has already seen the answer. Section 5 is the field list, the session-id rule, and the commands that print a conversation. EVAL_LIVE_JUDGE=false keeps the trace and the vote and does not start the judge thread.
 
 
 3. Other API actions
 
 Highlight
-POST /highlight reads the PDF from disk or URL and paint_citation_boxes draws a highlight annotation for each citation that has x0, y0, x1, y1 and a page. The response is a PDF. Streamlit offers it as a download under the citation table and from a matrix cell.
+POST /highlight reads the PDF from disk or URL and paint_citation_boxes draws a highlight. Technology is pypdf: PdfReader, PdfWriter, and pypdf.annotations.Highlight. Each citation that has x0, y0, x1, y1 and a page becomes a quad (top-left, top-right, bottom-left, bottom-right). The response is a PDF. Streamlit offers it as a download under the citation table and from a matrix cell.
 
 Matrix
-POST /matrix takes pdf_urls, builds or loads each scorecard, and build_matrix lines the papers up. A contradiction is recorded when two papers report related endpoints and their intervals disagree. Duplicate URLs are dropped.
+POST /matrix takes pdf_urls, builds or loads each scorecard through the normal PaperChatBot path, and build_matrix in matrix.py lines the papers up. Duplicate URLs are dropped by unique_pdf_urls. A contradiction is recorded when two papers report related endpoints (token overlap on the endpoint name, stop words removed) and their interval directions disagree (above the null, below the null, or includes the null). Papers that were not loaded are not called contradictory. matrix.py does not open PDFs itself.
 
 Study bundle
-POST /bundle takes a main PDF plus optional supplement and protocol paths. compute_study_id hashes the ordered roles and paths. Each file is indexed through the normal pipeline, then tag_documents_for_study and persist_study_tags write study_id and doc_role onto the Weaviate objects. The bundle JSON is saved under chatwithpdf/bundles/. Later questions on the main paper can search the companion collections, as in section 2.6.
+POST /bundle takes a main PDF plus optional supplement and protocol paths. compute_study_id hashes the ordered roles and paths with SHA256. Each file is indexed through the normal pipeline, then tag_documents_for_study sets study_id and doc_role on the in-memory chunks and persist_study_tags writes those two properties onto the existing Weaviate objects with collection.data.update. Vectors are not recomputed. The bundle JSON is saved under chatwithpdf/bundles/. Later questions on the main paper can search the companion collections, as in section 2.6.
 
 Batch titles
-POST /batch_generate_details builds a PaperChatBot per URL in a thread pool, then asks each one for a title and a description from the full text.
+POST /batch_generate_details builds a PaperChatBot per URL in a ThreadPoolExecutor, then asks each one for a title and a description from the full text through the title_generation and description_generation tools.
 
 Health
-GET /health returns {"status": "ok"}.
+GET /health returns {"status": "ok"}. It does not check Weaviate or Vertex.
+
+Feedback and usage
+POST /feedback writes vote up or down onto the trace and can schedule the judge. GET /sessions/<id> and GET /users/<id> are the rollups in section 5. GET, POST, and DELETE /users/<user_id>/papers keep the sidebar library. Deleting a paper removes that user's session links. It does not delete the Weaviate collection, because another user may share the same file hash.
 
 
 4. What each Python file does
 
+Paths are from the repository root. "Owns" means the functions a reader should open first.
+
 chatwithpdf/src/app.py
-Flask routes. Owns the in-process chatbot cache, per-PDF locks, and the calls into PaperChatBot for chat, scorecard, matrix, highlight, bundle, feedback, sessions, and batch titles.
+Flask application. Creates the app, configures logging, and on __main__ warms Docling then listens on 0.0.0.0:5000. Owns chatbot_cache, a lock per PDF path, and shared_document_lock around indexing. Routes: GET /health, POST /chat, POST /feedback, GET /sessions/<session_id>, GET /users/<user_id>, GET|POST|DELETE /users/<user_id>/papers, POST /highlight, POST /scorecard, POST /matrix, POST /batch_generate_details, POST /bundle. _load_bot drops a cached bot when the file bytes on disk no longer match rag_index_name. _session_history reads the last turns from Redis or disk and merges them with the history the browser sent. It does not parse, embed, or call Gemini itself.
 
 chatwithpdf/src/streamlit_app.py
-The local page. Saves uploads, calls the API, shows the scorecard, the chat, citation highlights, the comparison matrix, and the study-bundle controls. It holds the visible chat in the browser session. The sidebar asks for a user id. That id is typed by the person and is not a password. The same id on a later day groups their sessions. A session id is still one conversation: one user, one PDF, one calendar day. A new day or a different PDF gets a new 32-hex session id. The caption above the chat shows the user, the day, and the session id.
+The local page. Technology is Streamlit plus requests. Start the API first, then streamlit run streamlit_app.py from chatwithpdf/src. api_base defaults to http://127.0.0.1:5000. save_upload writes PDFs under src/uploads and disambiguates same names with an 8-character SHA256. _load_scorecard posts /scorecard and retries with force when the card is blank. show_card, show_appraisal, show_live, and show_statistics render the scorecard. The chat form posts /chat, keeps messages in st.session_state, and shows the citation table. send_feedback posts /feedback. render_study_bundle_panel posts /bundle. show_matrix and the cell highlighter post /matrix and /highlight. chat_session_id builds one 32-hex id per user, PDF, and calendar day. The sidebar user id is stored in the query string. This file does not import Docling, Weaviate, or the chat model.
 
 chatwithpdf/src/pdf_chatbot_api_format.py
-PaperChatBot. Downloads or reads the PDF, hashes it, connects the pieces, routes the question, rewrites and expands it, retrieves, generates, checks claims, and maps CHUNK ids to pages. Also builds the Vertex chat client and loads prompts.yml.
+PaperChatBot, the object one PDF becomes. Mixes in WeaviateStoreMixin and ChunkingMixin. Loads .env, loads prompts.yml, and builds the Vertex chat client in vertex_chat_model (ChatOpenAI, httpx bearer hook, temperature 0, thinking budget 0). __init__ hashes the PDF, connects Weaviate, loads or parses, and builds the scorecard. chat() is the question path: trace, input refusal, route, rewrite, expand, retrieve or full-paper read, generate, ground_answer, quote check, citation labels. Also defines QueryRouter, CitedClaim, ClaimList, expand_known_medical_terms, verify_grounded_claims, apply_citations, apply_claim_guardrails, and generate_details_for_chatbot. The retrieval candidate count, hop count, and rewrite timeout are the constants and env reads in this file (RETRIEVAL_CANDIDATES, RETRIEVAL_MAX_HOPS, REWRITE_TIMEOUT_S).
 
 chatwithpdf/src/chunking.py
-Docling parse, Gemini figure descriptions, Unstructured fallback, section labels, 600-token chunks, sentence overlap, and table summaries' place in the chunk metadata. ChunkingMixin._load_and_process_documents is the ingest function.
+Ingest parse and chunking. Docling DocumentConverter with PdfPipelineOptions, OCR chosen by pdf_has_text_layer (pypdf), TableFormer fast or accurate, picture crops, and warm_docling for startup. Figure description is Vertex generateContent via requests, JPEG via Pillow, ThreadPoolExecutor, FIGURE_VISION and FIGURE_VISION_WORKERS. Unstructured partition_pdf strategy hi_res is only the fallback, and it does not describe figures. ChunkingMixin._load_and_process_documents is the ingest function: 600-token chunks, sentence overlap, section labels, table summaries stored as embed_text, then stamp_biomedical_metadata, then _index_chunks_in_weaviate. estimate_tokens, overlap_tail, classify_section, and html_table_to_markdown live here.
 
 chatwithpdf/src/weaviate_store.py
-Collection schema, Vertex embeddings, batch insert, reload, hybrid search, and the MedCPT reranker. Also the small NCBI MeSH helper used during query expansion. text_to_embed decides which string becomes the vector.
+The vector store. WeaviateStoreMixin creates the collection (no server-side vectorizer, HNSW, cosine), embeds with Vertex text-embedding-004 task types RETRIEVAL_DOCUMENT and RETRIEVAL_QUERY, inserts with batch.dynamic and caller-supplied vectors, reloads with fetch_objects, updates study tags without recomputing vectors, and runs hybrid search with HybridFusion.RANKED. text_to_embed decides which string becomes the vector. pack_embedding_inputs and the retry loop are the request shaper. rerank_documents loads ncbi/MedCPT-Cross-Encoder through transformers, quantizes Linear layers to int8 on CPU, and scores windows. fetch_mesh_synonyms is the NCBI MeSH helper used during query expansion. It is not used at index time.
 
 chatwithpdf/src/biomedical_nern.py
-Local drug and disease alias registry. At index time it stamps concept ids and aliases onto chunks and does not call the network. At query time it can also ask RxNorm and MeSH for names the registry does not contain.
+Local drug, gene, and disease alias registry plus optional live lookups. _CONCEPT_REGISTRY is a dict in this file (RxNorm-style drug ids, HGNC gene ids, MeSH-style disease ids) compiled into regexes at import. stamp_biomedical_metadata runs at index time and only uses that dict. It writes concept_ids and entity_aliases and does not call the network. query_expansion_terms and expand_query_with_nern run at question time. When NERN_EXTERNAL is not false they call RxNorm (rxnav.nlm.nih.gov/REST/drugs.json) and then NCBI MeSH for name-like tokens the registry missed. Failures are cached as an empty list so a dead API is not retried on every token.
 
 chatwithpdf/src/guardrails.py
-Refuses off-paper questions before retrieval. Checks that numbers in an answer appear in the retrieved chunks. Drops a weak tail of reranker scores. Tells the model that chunk text is evidence, not instructions.
+Code checks with no model of their own. refused_user_input refuses obvious off-paper and non-clinical romantic questions before retrieval, using the three regexes at the top of the file, and leaves anything with a clinical word alone. obvious_tool and history_needs_rewrite and accept_rewritten_question are the routing and rewrite helpers. ground_answer finds numbers the chunks do not contain and attaches stats_audit results. llm_quote_check_needed reads QUOTE_CHECK_LLM (off, always, or the default risk). apply_rerank_margin and indexes_to_deepen decide which rerank scores and which later windows are kept. SOURCE_DATA_NOTICE is the sentence added to prompts so chunk text is treated as evidence. cited_chunk_indexes parses CHUNK_N marks.
 
 chatwithpdf/src/evidence.py
-Builds and caches the clinical scorecard. Selects which chunks go into that prompt, checks that each quoted value really occurs in the cited chunk, and detects author/title/DOI questions so retrieval can keep the opening pages.
+Builds and caches the clinical scorecard. EvidenceCardModel and SourcedValue and OutcomeValue are the Pydantic schema Gemini must fill. extract_evidence_card selects chunks, calls the chat model with the evidence_card prompt, and drops any value whose quote is not in the cited chunk. save_card and load_cached_card use chatwithpdf/scorecards/<hash>.json. is_paper_metadata_question detects author, title, affiliation, and DOI questions so retrieval can skip expansion and keep the opening pages. locate_quote, render_evidence_context, and select_evidence_chunks are shared with appraisal.py.
 
 chatwithpdf/src/stats_audit.py
-Reads an estimate, a confidence interval, and a p-value from text. Ratio measures use a null of 1. Difference measures use a null of 0. It does not call a result significant unless the interval stays on one side of that null.
+Pure Python. No model and no network. audit_claim and audit_estimate read an estimate, a confidence interval, and a p-value from text. Ratio measures (HR, OR, RR, IRR) use a null of 1. Difference measures (MD, RD) use a null of 0. A result is not marked significant unless the interval stays on one side of that null. It also flags the words "significant" or "superior" when the interval crosses the null, a p-value that disagrees with the interval, and per-protocol versus intention-to-treat wording. Alpha is 0.05.
 
 chatwithpdf/src/appraisal.py
-Checklist notes for one paper. Model-written items are kept only when the quote is in a chunk. Red flags from the interval audit and from a direct text scan do not use the model. This is not an official GRADE or Cochrane rating.
+Checklist notes for one paper. build_appraisal picks RoB 2 style items for a trial, STROBE style items for an observational paper, and PRISMA style items for a systematic review, from the study_design field and from the text. Items the model writes are kept only when the quote is in a chunk. Red flags from the interval audit and from a direct text scan do not use the model. The return value is notes on the scorecard. It is not an official GRADE or Cochrane rating.
 
 chatwithpdf/src/live_evidence.py
-HTTP lookups for one article: Crossref for the DOI, PubMed for a retraction flag, ClinicalTrials.gov for the NCT record, and OpenAlex for newer citing papers. Each call has a short timeout. A failure is recorded and the card still returns.
+HTTP lookups for one article, each with an 8 second timeout and a JSON Accept header. find_identifiers pulls DOIs and NCT numbers out of the chunks and the trial id with regexes. crossref_record reads api.crossref.org for retraction and correction links. A PubMed check looks for a retraction flag. ClinicalTrials.gov returns the NCT record. OpenAlex returns newer citing papers. live_evidence_for_paper gathers those calls. A failed service is recorded in errors and the function still returns.
 
 chatwithpdf/src/intelligence.py
-Attaches the interval check, the appraisal, and the live lookups onto a scorecard that was already extracted. Skips live HTTP when LIVE_EVIDENCE is false.
+The join step after the scorecard text exists. enrich_card writes statistics onto each outcome via audit_estimate, writes appraisal via build_appraisal, and writes live_evidence via live_evidence_for_paper. LIVE_EVIDENCE=false stores a skipped block instead of calling HTTP. Returns whether the card changed so the caller can save it.
 
 chatwithpdf/src/matrix.py
-Turns several scorecards into one comparison table and flags endpoint intervals that disagree. It does not load PDFs itself.
+Turns several scorecards into one comparison table. build_matrix and matrix_rows read population, intervention, design, and primary outcomes. _direction uses the statistics block (includes null, above null, below null). A contradiction row is recorded only when two papers share endpoint tokens and those directions disagree. unique_pdf_urls drops duplicate paths. This file does not load PDFs or call a model.
 
 chatwithpdf/src/study_bundle.py
-Bundle ids, bundle JSON on disk, and the rules for when a question should also search a supplement or a protocol. Tags chunk metadata with study_id and doc_role.
+Bundle ids and on-disk JSON under chatwithpdf/bundles/. compute_study_id hashes ordered role and path pairs. save_study_bundle, load_study_bundle, and find_bundle_for_pdf read and write that JSON. tag_documents_for_study sets study_id and doc_role on chunk metadata. companion_roles_for_query and query_needs_supplement decide when a question should also search a supplement or a protocol. pin_role_documents reserves slots after rerank so those companion chunks survive the margin cut. belongs_to_study drops chunks tagged to a different study.
 
 chatwithpdf/src/multi_hop.py
-Looks at the question and the chunks already retrieved and plans a small number of follow-up searches, for a missing table or a methods section the first search did not cover. Merges those chunks without duplicates.
+Regex planner for a small number of follow-up searches. plan_followup_steps looks at the question and the chunks already retrieved. It returns a list of dicts, each with query and scope, for a table or figure label the first set missed, a subgroup word in the question, or a methods or appendix mention when that section is not already retrieved. plan_followup_queries returns only the query strings. merge_unique_documents appends new chunks, drops duplicates, and stops at a max count. It does not call Weaviate. The caller runs the searches.
 
 chatwithpdf/src/stateless_synthesis.py
-Shared locks, the Redis-or-disk store for session history and document records, and the map-reduce summarizer used when a whole-paper answer is too long for one prompt. Redis history expires after 86400 seconds (one day). The disk fallback does not expire. This store is what the model uses as prior turns. It is separate from the trace files, which do not expire.
+Shared process helpers. state_get, state_set, and state_delete store session history and document records in Redis when REDIS_URL is set and ping succeeds, otherwise as JSON files under chatwithpdf/state_store. Redis values expire after 86400 seconds. The disk files do not. This store is what the rewrite step uses as prior turns. It is separate from the trace files, which do not expire. stateless_mode reads STATELESS_MODE and defaults to true. shared_document_lock is the cross-worker lock around indexing (Redis, else a file lock, else the in-process lock). hierarchical_summarize_documents and _group_chunks_for_map are the map-reduce summarizer for a whole-paper answer that does not fit one prompt.
 
 chatwithpdf/src/highlight_pdf.py
-Copies the source PDF and adds a highlight annotation on each citation rectangle. Uses pypdf.
+Copies the source PDF and adds a highlight annotation on each citation rectangle. Uses pypdf PdfReader, PdfWriter, and Highlight. paint_citation_boxes returns PDF bytes. Citations without a page and four coordinates are skipped. No model and no Weaviate.
 
 chatwithpdf/src/observability.py
-Writes one JSON trace per question: route, rewritten query, retrieved chunks, stage timings, token counts, cost, guardrail flags, and the later vote. Links that file to the session id. Schedules the judge. Does not score by itself. Also writes one ingest record per PDF open: content hash, cache hit, step times, Gemini tokens, embedding characters, and cost.
+One JSON trace per question and one ingest record per PDF open. begin_trace, stage, note, add_usage, set_route, set_rewritten, set_expanded, set_retrieval, record_guardrail, record_answer, and save_trace fill data/traces/<id>.json. save_feedback updates the vote. schedule_judge starts the background Ragas thread. summarize_session and summarize_user build the rollups behind GET /sessions and GET /users. IndexSession, start_index, note_index, index_stage, note_gemini_usage, note_embed_usage, and finish_index write the PDF-open record under data/traces/indexes/. gemini_token_rates and estimate_cost price Gemini at the Vertex list rate. estimate_embed_cost prices embedding characters. remember_user_paper, list_user_papers, and delete_user_paper keep the sidebar library on disk. A trace write failure is logged. It does not change the answer text.
 
 chatwithpdf/src/trace_db.py
-Upserts a chat into chat_turns and a PDF open into pdf_ingests. chat_turns stores user_id, session_day, and doc_id (the SHA256). pdf_ingests stores content_hash and the user_id that opened the file. The JSON file remains the record written on the request path. A database outage does not change the answer or the parse.
+Optional Postgres copy through psycopg. TRACE_DATABASE_URL empty means every function returns immediately. upsert_turn writes chat_turns (user_id, session_day, doc_id, route, tokens, cost, vote, the three judge scores, top_rerank_score). upsert_ingest writes pdf_ingests (content_hash, cache_hit, parser, spans, chat cost, embed cost). delete_user_turns removes rows when a user deletes a paper from the library. The JSON file remains the record written on the request path. A database outage does not change the answer or the parse.
 
 chatwithpdf/src/eval_judge.py
-Scores a saved trace with Ragas. A retrieval answer gets context relevance. A thumbs-down or a missing number also gets faithfulness and answer relevancy. Context recall and reference context precision run only when the trace has a written reference answer. Judge token counts are added onto the same trace. If Ragas is not installed, the trace is marked skipped and the API still starts.
+Scores one saved trace with Ragas. Ragas is imported inside _ragas_metrics, so the API starts when the package is missing and the trace is marked skipped with the install line for requirements-eval.txt. score_trace loads the JSON, picks metric names from observability.metric_names, and runs single_turn_score. A retrieval answer gets context relevance. A thumbs-down or a missing number also gets faithfulness and answer relevancy. Context recall and reference context precision run only when the trace has a reference_answer. Judge token counts are added onto the same trace through the Vertex async client. The chat response is not delayed for this.
+
+chatwithpdf/src/prompts.yml
+Not Python. Loaded once at import of pdf_chatbot_api_format.py. Sections include abstract, description, router (fast_path plus the model router text), the per-tool answer instructions, the table summary, the rewrite prompt, the query expand prompt, evidence_card, and the appraisal prompt. Changing a prompt does not require a code change. Changing a tool name does, because QueryRouter's Literal list has to match.
 
 eval/show_traces.py
-Prints saved traces as route, vote, wall time, tokens, cost, step times, judge scores, the answer, and the chunk pages. This is the SSH view of one conversation.
+Command-line printer for saved traces. Reads TRACE_DIR or data/traces. Prints route, vote, wall time, tokens, cost, step times, judge scores, the answer, and the chunk pages. Flags: --session, --user, --pdf, --limit. This is the SSH view of one conversation. It does not call the model.
 
 eval/show_ingests.py
-Prints PDF open records: content hash, cache hit, parser, chunk count, wall time, step times, and chat plus embedding cost.
+Command-line printer for PDF open records under data/traces/indexes. Prints content hash, cache hit, parser, chunk count, wall time, step times, and chat plus embedding cost. Flags: --hash, --pdf, --limit. It does not call the model.
 
 eval/run_offline.py
-Reads eval/golden.jsonl, runs each filled pdf_url and question through PaperChatBot, and scores the saved traces. Blank rows are skipped. A reference_answer on a row turns on the reference-based metrics.
+Reads eval/golden.jsonl, skips rows with a blank pdf_url or question, constructs PaperChatBot, asks each question, and calls eval_judge.score_trace on the saved trace. A reference_answer on a row turns on context recall and context precision. Requires the API dependencies plus requirements-eval.txt, and a reachable Weaviate and Vertex, because it runs the real chatbot rather than a stub.
 
 tests/test_guardrails.py
-Checks the input refusal and the in-code number check.
+Unit tests for the input refusal and the in-code number check. No network.
 
 tests/test_stats_audit.py
-Checks interval and p-value judgments.
+Unit tests for interval and p-value judgments, including a ratio whose interval crosses 1 and a difference whose interval crosses 0.
 
 tests/test_observability.py
-Checks trace writing, cost fields, and session summaries.
+Unit tests for trace writing, cost fields, session summaries, and ingest records. Uses temporary directories rather than the live TRACE_DIR.
 
 tests/test_phase_gaps.py
-Checks behaviors added around bundles, retrieval filters, evidence grounding, and related gaps.
+Unit tests for behaviors added around bundles, retrieval filters, evidence grounding, citation labels, and related gaps. Looks at the pure functions. It does not require Weaviate.
 
 
 5. Observability: what you can read after a chat
 
-The page on the rag-app VM (Streamlit on port 8501) shows a user id, the calendar day, and a session id above the conversation. The session id groups one conversation. The user id groups every conversation that person starts, including a later day and a different PDF. There is no password. The person types the same id each visit. The query string keeps ?user= so a bookmark brings the id back.
+On the rag-app VM, Postgres is the rag-postgres container, database rag_obs, user rag. That one database holds two tables. chat_turns is one row per answer. pdf_ingests is one row per PDF open, including parse latency and Vertex cost. Weaviate, on port 8080 of the same machine, stores the chunks and the vectors. It does not store the timers or the dollar amounts. JSON copies of both records are on the rag-traces volume at /data/traces inside the rag-app container.
+
+The page (Streamlit on port 8501) shows a user id, the calendar day, and a session id above the conversation. The session id groups one conversation. The user id groups every conversation that person starts, including a later day and a different PDF. There is no password. The person types the same id each visit. The query string keeps ?user= so a bookmark brings the id back.
 
 5.1 What is stored for one question
 chat() opens a trace, fills it while the question runs, and writes data/traces/<trace_id>.json (TRACE_DIR on the VM, usually /data/traces). The same payload is upserted into Postgres chat_turns when TRACE_DATABASE_URL is set. A second file, data/traces/sessions/<session_id>.json, lists the trace ids for that session in order.
@@ -224,13 +326,13 @@ chat() opens a trace, fills it while the question runs, and writes data/traces/<
 The fields that match the SSH printout:
 
 - query. The text the user typed.
-- route. The tool name. insights, specific_qa, reference_extractor, and abstract_handler are routes from section 2.4.
+- route. The tool name. insights, specific_qa, reference_extractor, and abstract_handler are routes from section 2.4. input_refused is the guardrail in section 2.3.
 - vote. null until the user clicks Useful (up) or Not useful (down). The click is POST /feedback and updates the same file.
 - wall_ms. Time from the start of chat() until the JSON response is ready. The background judge is not inside this number.
 - tokens and cost_usd. Gemini input and output tokens on this trace, priced at the Vertex list rate for the configured model. Gemini 3.5 Flash on the global endpoint is $1.50 per million input tokens and $9.00 per million output tokens. After the judge finishes, its tokens are added onto this same row, so the cost can rise after wall_ms was already saved.
 - steps. Milliseconds inside the request. route, rewrite, expand, embed, hybrid_search, rerank, generate, and guardrail appear only when that step ran. rerank is the local MedCPT cross-encoder. On CPU it is often most of wall_ms. hybrid_search is the Weaviate call and is usually a few tens of milliseconds. guardrail stays near 1 ms when every number is already in the chunks. It becomes many seconds when a number is missing, because that path calls Gemini for verbatim quotes before the response returns.
 - top_rerank_score. The highest MedCPT score among the chunks that were kept. Empty when the route did not search.
-- judge and scores. Written by the background thread. status done means the scorer finished.
+- judge and scores. Written by the background thread. status done means the scorer finished. status skipped means Ragas is not installed.
 - chunks. Page, section, doc_role, and rerank score for each kept chunk. A companion chunk with no cross-encoder score prints rerank=None. Those are the slots reserved for a supplement or a protocol.
 
 context_relevance asks whether the retrieved chunks contain what the question needs. It is a Ragas reference-free context score, 0 to 1. It is not the MedCPT rerank score. A high rerank score and a low context_relevance means the chunks look similar to the question and still do not cover what was asked. faithfulness asks whether the answer stays inside those chunks. answer_relevancy asks whether the answer addresses the question.
@@ -256,19 +358,19 @@ Ten days later the same person types the same user id and gets a new session id.
 The model does not remember that earlier chat. Streamlit history lives in the browser tab. The server copy in Redis expires after one day. A question asked ten days later is a new trace with empty history, against the chunks already stored for that file hash. The paper is not parsed again when the Weaviate collection still has objects. Compare the two traces by the question text and the PDF path. The new one will not list the old one under its session id.
 
 5.3 Commands on the rag-app VM
-The session id is the caption above the chat. Copy it from the page, then SSH to the VM that runs the rag-app container.
+The session id is the caption above the chat. Copy it from the page, then SSH to the VM that runs the rag-app container. These read chat_turns and the JSON traces, which are the answer record.
 
-Pretty print, newest questions first in the file listing sense. This matches the route / vote / wall_ms / steps / scores / answer / chunks layout:
+Pretty print one conversation. This matches the route / vote / wall_ms / steps / scores / answer / chunks layout:
+
+    docker exec rag-app python /app/eval/show_traces.py --session 926bb7dfec274f60b7fced7857a3aa11
+    docker exec rag-app python /app/eval/show_traces.py --limit 20
+    docker exec rag-app python /app/eval/show_traces.py --user USER_ID
+    docker exec rag-app python /app/eval/show_traces.py --pdf e012009
+
+`--session` prints that conversation in order. `--pdf` and the default listing print the newest matches, 20 unless you pass `--limit`. TRACE_DIR inside the container points at the rag-traces volume (/data/traces). If the image is older and does not contain eval/show_traces.py yet:
 
     docker cp eval/show_traces.py rag-app:/tmp/show_traces.py
-    docker exec rag-app python /tmp/show_traces.py --limit 20
     docker exec rag-app python /tmp/show_traces.py --session SESSION_ID
-    docker exec rag-app python /tmp/show_traces.py --user USER_ID
-    docker exec rag-app python /tmp/show_traces.py --pdf e012009
-
-`--session` prints that conversation in order. `--pdf` and the default listing print the newest matches, 20 unless you pass `--limit`.
-
-After the image contains eval/show_traces.py, the same commands use python /app/eval/show_traces.py and the docker cp line is unnecessary. TRACE_DIR inside the container points at the rag-traces volume (/data/traces).
 
 One session as JSON, including mean scores and step times, without the full answer body:
 
@@ -304,11 +406,55 @@ A second open of the same bytes sets cache_hit true. wall_ms is the Weaviate loa
 
 Each open is one JSON file under data/traces/indexes/events/ and one row in pdf_ingests. The latest open for a path is also indexes/<path key>.json, which session summaries attach. The latest open for a hash is indexes/by_hash/<sha256>.json.
 
+One open, from the JSON ingest record:
+
+    docker exec rag-app python /app/eval/show_ingests.py --hash 3db52f02f29acd3b6b7335ef2dffc8c813574e376b5867937a23101f15cd043d
+    docker exec rag-app python /app/eval/show_ingests.py --limit 20
+
+If that path is not in the image yet:
+
     docker cp eval/show_ingests.py rag-app:/tmp/show_ingests.py
-    docker exec rag-app python /tmp/show_ingests.py --limit 20
     docker exec rag-app python /tmp/show_ingests.py --hash CONTENT_HASH
+
+The same rows in pdf_ingests. The first query is one line per step. span name is parse, chunk, embed, weaviate_write, scorecard, or load. latency_ms is that step. chat_cost_usd, embed_cost_usd, and cost_usd repeat on every step line because they are columns of the ingest row, not of the span. parse includes the figure calls. A cache hit has load instead of parse, chunk, and embed.
+
+    docker exec rag-postgres psql -U rag -d rag_obs -c "select regexp_replace(pdf_url, '.*/', '') as pdf, span->>'name' as step, round((span->>'latency_ms')::numeric) as ms, chat_cost_usd, embed_cost_usd, cost_usd from pdf_ingests, jsonb_array_elements(spans) span order by pdf_ingests.updated_at;"
+
     docker exec rag-postgres psql -U rag -d rag_obs -c "select updated_at, user_id, content_hash, cache_hit, parser, chunk_count, round(wall_ms) as wall_ms, chat_cost_usd, embed_cost_usd, cost_usd from pdf_ingests order by updated_at desc limit 20;"
 
     docker exec rag-postgres psql -U rag -d rag_obs -c "select updated_at, user_id, cache_hit, parser, round(wall_ms) as wall_ms, cost_usd, spans from pdf_ingests where content_hash = 'CONTENT_HASH' order by updated_at;"
 
-spans on the row are parse, chunk, embed, weaviate_write, scorecard, and load. parse includes the figure calls. A cache hit has load instead of parse, chunk, and embed.
+5.5 Weaviate collections on the VM
+Weaviate listens on port 8080. A collection name is the SHA256 of the PDF, letters and digits only, with a Pdf prefix when the hash starts with a digit. That is the same hash as pdf_ingests.content_hash and as doc_id on a later chat. Set KEY in the shell to the Weaviate API key. Do not write the key into this file or into the README.
+
+    export KEY="your-weaviate-api-key"
+
+List every collection:
+
+    curl -s -H "Authorization: Bearer $KEY" http://localhost:8080/v1/schema \
+      | python3 -c "import sys,json; print('\n'.join(c['class'] for c in json.load(sys.stdin).get('classes',[])))"
+
+Count the chunks in one collection. COL is the class name from the list above.
+
+    COL="B735b5baa24ef402f2a627b5e184b2c971ea6abb1ab083e76a02d5c280e07a4d"
+    curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+      -d "{\"query\":\"{ Aggregate { ${COL} { meta { count } } } }\"}" \
+      http://localhost:8080/v1/graphql | python3 -m json.tool
+
+Fetch objects, then a one-line view of doc_role, study_id, chunk_index, source, and the start of the text:
+
+    curl -s -H "Authorization: Bearer $KEY" "http://localhost:8080/v1/objects?class=${COL}&limit=5" \
+      | python3 -m json.tool
+
+    curl -s -H "Authorization: Bearer $KEY" "http://localhost:8080/v1/objects?class=${COL}&limit=20" \
+      | python3 -c "
+import sys, json
+for o in json.load(sys.stdin).get('objects', []):
+    p = o.get('properties', {})
+    print(o.get('id'), '| role=', p.get('doc_role'), '| study=', p.get('study_id'), '| idx=', p.get('chunk_index'), '| src=', p.get('source'), '|', (p.get('text') or '')[:80].replace('\n',' '))
+"
+
+Delete one collection and every chunk in it. The next open of that file parses and embeds again. pdf_ingests and chat_turns are not removed by this call.
+
+    COL="Pdf3db52f02f29acd3b6b7335ef2dffc8c813574e376b5867937a23101f15cd043d"
+    curl -X DELETE -H "Authorization: Bearer $KEY" "http://localhost:8080/v1/schema/${COL}"

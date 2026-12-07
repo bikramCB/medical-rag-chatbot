@@ -1,31 +1,189 @@
-# medical-rag-chatbot
-Medical research PDF chatbot with hybrid retrieval, citations, and clinical document tools.
+# Medical RAG chatbot
 
-Every `/chat` call writes a trace under `data/traces/`. The Streamlit chat can mark an answer useful or not useful. A missing number or a "not useful" vote scores faithfulness, answer relevancy, and reference-free context precision in the background.
+Chat over a medical research PDF. The app parses the paper, stores section-aware chunks in Weaviate, and answers with page citations, a clinical scorecard, and a record of what each question cost.
 
-The full Ragas set, including context recall and context precision, runs offline:
+This is a reading aid for published papers. It is not a medical device and it does not give clinical advice.
+
+The step-by-step pipeline (parser, embeddings, guardrails, retrieval, and every Python file) is in [docs/pipeline_workflow.txt](docs/pipeline_workflow.txt). Chunk boundaries are in [docs/chunking_strategy.txt](docs/chunking_strategy.txt).
+
+## What it does
+
+- Parses a PDF with Docling. Unstructured `hi_res` runs only when Docling returns nothing. Figures large enough to read are described by Gemini.
+- Chunks the paper by section (about 600 tokens) and embeds the chunks with Vertex `text-embedding-004`.
+- Answers from hybrid search (BM25 plus vectors) and a local MedCPT cross-encoder, then checks that numbers in the answer appear in the retrieved chunks.
+- Builds a PICO-style scorecard once per file, checks printed confidence intervals in code, and can look up a DOI and an NCT number.
+- Compares several papers in one matrix, and can search a supplement or protocol that belongs to the same study.
+- Writes one trace per question and one ingest record per PDF open.
+
+## Requirements
+
+- Python 3.12
+- A running Weaviate 1.27 server. The Python client must be at least 4.18 and below 4.25. Client 4.25 refuses server 1.27.
+- Google Cloud Application Default Credentials and `VERTEX_PROJECT` or `GOOGLE_CLOUD_PROJECT`. There is no Gemini API key string. Chat and figure calls use `gemini-3.5-flash` on the global endpoint. Embeddings use `us-central1`.
+- Optional: Redis (`REDIS_URL`) for session history. Without it, history is a JSON file.
+- Optional: Postgres (`TRACE_DATABASE_URL`) for the queryable copy of traces and ingest records. The JSON files are written either way.
+
+```bash
+pip install -r requirements.txt
+```
+
+Ragas scoring is separate. The API starts without it.
+
+```bash
+pip install -r requirements-eval.txt
+```
+
+## Run it locally
+
+From `chatwithpdf/src`, start the API, then the page:
+
+```bash
+python app.py
+streamlit run streamlit_app.py
+```
+
+Flask listens on port 5000. Streamlit calls `http://127.0.0.1:5000`. The first run loads Docling's layout models before it serves traffic.
+
+Put settings in `chatwithpdf/.env` or `chatwithpdf/src/.env`. The names and defaults are listed in section 0 of [docs/pipeline_workflow.txt](docs/pipeline_workflow.txt). The ones a local run usually needs:
+
+| Variable | Purpose |
+| --- | --- |
+| `VERTEX_PROJECT` | Google Cloud project for Gemini and embeddings |
+| `WEAVIATE_HOST` | Weaviate HTTP host. Default `localhost` |
+| `WEAVIATE_http_port` | Default `8080` |
+| `WEAVIATE_GRPC_PORT` | Default `50051` |
+| `WEAVIATE_API_KEY` | Sent when the server requires a key. Leave empty for an open local server |
+| `TRACE_DATABASE_URL` | Postgres URL. Empty means JSON files only |
+| `REDIS_URL` | Shared session history. Empty means a file under `chatwithpdf/state_store` |
+
+Upload a PDF in the sidebar. The first request parses and indexes it. A later open of the same bytes reuses the Weaviate collection, which is named from the SHA256 of the file.
+
+## Layout
 
 ```
-pip install -r requirements-eval.txt
+chatwithpdf/src/     Flask API, Streamlit page, parsing, retrieval, prompts
+eval/                Trace printers and the offline Ragas run
+tests/               Unit tests that do not need Weaviate
+docs/                Pipeline, chunking rules, and the scale-out sketch
+ci-cd/               Dockerfile and the container start script
+papers/              Sample PDFs
+```
+
+`python -m pytest tests` runs the unit tests.
+
+Offline scores, after `eval/golden.jsonl` has `pdf_url` and `question` filled in:
+
+```bash
 python eval/run_offline.py
 ```
 
-Fill `pdf_url`, `question`, and `reference_answer` in `eval/golden.jsonl` first. Rows with a blank `pdf_url` are skipped. Set `EVAL_LIVE_JUDGE=false` to keep the traces and the votes without the extra model calls.
+A `reference_answer` on a row turns on context recall and context precision. `EVAL_LIVE_JUDGE=false` keeps traces and votes and skips the extra model calls.
 
-On the rag-app VM the same files are in the `rag-traces` volume, and each question is also one row in Postgres (`chat_turns` on the `rag-postgres` container). Each PDF open is a row in `pdf_ingests` (content hash, step latency, Gemini cost, embedding cost). `eval/show_ingests.py` prints those rows. Use the same Postgres, including Cloud SQL, via `TRACE_DATABASE_URL`. Do not add a second VM for this. The sidebar user id groups every session for one person. A session id is one PDF on one calendar day, so a later day gets a new session id under the same user id. The old questions stay on disk and are found by user id, PDF path, or the SHA256. `docs/pipeline_workflow.txt` section 5 has the full field list.
+## Deployed VM
 
+A push to `main` rebuilds the `rag-app` container on the self-hosted runner and restarts it on port 8501. The same VM also runs Postgres. Weaviate is already on that machine at port 8080. The app reaches Postgres as `rag-postgres` on the `rag-net` Docker network. `TRACE_DATABASE_URL` points at database `rag_obs`.
+
+JSON traces still land on the `rag-traces` volume (`/data/traces` inside the container). Postgres is the copy you query. If Postgres is down, the PDF still indexes and the chat still answers. The JSON file is the record.
+
+### One Postgres database, two tables
+
+`rag-postgres` is one Postgres 16 container. The database name is `rag_obs`. User is `rag`. It holds both of the queryable records:
+
+| Table | What it stores |
+| --- | --- |
+| `chat_turns` | One row per answer: question, route, answer cost, vote, judge scores, rerank score |
+| `pdf_ingests` | One row per PDF open: content hash, parser, per-step latency, Gemini cost, embedding cost |
+
+Parse latency and cost are not inside Weaviate. Weaviate stores the chunk text and the vectors. The timers and the dollar amounts for that parse are the `pdf_ingests` row, keyed by the same SHA256 Weaviate uses as the collection identity.
+
+### Chat answers
+
+The session id is the caption above the conversation. This prints that conversation from the trace files:
+
+```bash
+docker exec rag-app python /app/eval/show_traces.py --session 926bb7dfec274f60b7fced7857a3aa11
 ```
-docker cp eval/show_traces.py rag-app:/tmp/show_traces.py
-docker exec rag-app python /tmp/show_traces.py --session SESSION_ID
-docker exec rag-app python -c "import json,urllib.request; print(urllib.request.urlopen('http://127.0.0.1:5000/sessions/SESSION_ID').read().decode())"
-docker exec rag-postgres psql -U rag -d rag_obs -c "select updated_at, session_id, left(query,80), route, vote, cost_usd, faithfulness, answer_relevancy, context_relevance, top_rerank_score from chat_turns order by updated_at desc limit 20;"
+
+Replace the id to read another conversation. `--user`, `--pdf`, and `--limit` are the other filters. A rollup without the full answer body:
+
+```bash
+docker exec rag-app python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:5000/sessions/SESSION_ID').read().decode())"
 ```
 
-`cost_usd` uses the Vertex list price for the configured Gemini model. Gemini 3.5 Flash on the global endpoint is $1.50 per million input tokens and $9.00 per million output tokens. Judge calls add their tokens onto the same row. Set `VERTEX_INPUT_USD_PER_MILLION` and `VERTEX_OUTPUT_USD_PER_MILLION` only when you want a different rate.
+Recent answers in Postgres:
 
-Each retrieved chunk keeps its rerank score. A search answer also gets `context_relevance` in the background: that is the Gemini score for whether those chunks contain what the question asks. Faithfulness and answer relevancy still run when the vote is "not useful" or a number is missing from the chunks.
+```bash
+docker exec rag-postgres psql -U rag -d rag_obs -c "select updated_at, user_id, session_day, session_id, left(query,80) as query, route, vote, round(wall_ms) as wall_ms, cost_usd, faithfulness, answer_relevancy, context_relevance, top_rerank_score from chat_turns order by updated_at desc limit 30;"
+```
 
+`cost_usd` is the Vertex list price for the configured Gemini model. Gemini 3.5 Flash on the global endpoint is $1.50 per million input tokens and $9.00 per million output tokens. Judge calls add their tokens onto the same row after the user has already seen the answer.
+
+### Parse latency and cost
+
+One open, including each step (parse, chunk, embed, Weaviate write, scorecard, or a cache load):
+
+```bash
+docker exec rag-app python /app/eval/show_ingests.py --hash 3db52f02f29acd3b6b7335ef2dffc8c813574e376b5867937a23101f15cd043d
 ```
-docker exec rag-app ls /data/traces
-docker exec rag-app python /app/eval/run_offline.py /app/eval/golden.jsonl
+
+The same rows, one line per step, from `pdf_ingests`. `chat_cost_usd` is Gemini (figures, table summaries, scorecard). `embed_cost_usd` is `text-embedding-004`. `cost_usd` is the sum. Docling itself has latency and no token bill.
+
+```bash
+docker exec rag-postgres psql -U rag -d rag_obs -c "select regexp_replace(pdf_url, '.*/', '') as pdf, span->>'name' as step, round((span->>'latency_ms')::numeric) as ms, chat_cost_usd, embed_cost_usd, cost_usd from pdf_ingests, jsonb_array_elements(spans) span order by pdf_ingests.updated_at;"
 ```
+
+Latest opens, one row per file:
+
+```bash
+docker exec rag-postgres psql -U rag -d rag_obs -c "select updated_at, user_id, content_hash, cache_hit, parser, chunk_count, round(wall_ms) as wall_ms, chat_cost_usd, embed_cost_usd, cost_usd from pdf_ingests order by updated_at desc limit 20;"
+```
+
+A second open of the same bytes sets `cache_hit` true. `embed_cost_usd` stays 0 because the vectors are reused.
+
+### Weaviate collections
+
+Set `KEY` in the shell from the Weaviate API key on that VM. Do not commit the key.
+
+```bash
+export KEY="your-weaviate-api-key"
+```
+
+List collection names. Each paper is one collection. The name is the file SHA256, with a `Pdf` prefix when the hash starts with a digit.
+
+```bash
+curl -s -H "Authorization: Bearer $KEY" http://localhost:8080/v1/schema \
+  | python3 -c "import sys,json; print('\n'.join(c['class'] for c in json.load(sys.stdin).get('classes',[])))"
+```
+
+Count chunks in one collection:
+
+```bash
+COL="B735b5baa24ef402f2a627b5e184b2c971ea6abb1ab083e76a02d5c280e07a4d"
+curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d "{\"query\":\"{ Aggregate { ${COL} { meta { count } } } }\"}" \
+  http://localhost:8080/v1/graphql | python3 -m json.tool
+```
+
+Read a few objects, then a one-line summary of role, study, chunk index, source, and the start of the text:
+
+```bash
+curl -s -H "Authorization: Bearer $KEY" "http://localhost:8080/v1/objects?class=${COL}&limit=5" \
+  | python3 -m json.tool
+
+curl -s -H "Authorization: Bearer $KEY" "http://localhost:8080/v1/objects?class=${COL}&limit=20" \
+  | python3 -c "
+import sys, json
+for o in json.load(sys.stdin).get('objects', []):
+    p = o.get('properties', {})
+    print(o.get('id'), '| role=', p.get('doc_role'), '| study=', p.get('study_id'), '| idx=', p.get('chunk_index'), '| src=', p.get('source'), '|', (p.get('text') or '')[:80].replace('\n',' '))
+"
+```
+
+Delete one collection and every chunk in it. The next open of that file parses and embeds it again. This does not delete the `pdf_ingests` or `chat_turns` rows.
+
+```bash
+COL="Pdf3db52f02f29acd3b6b7335ef2dffc8c813574e376b5867937a23101f15cd043d"
+curl -X DELETE -H "Authorization: Bearer $KEY" "http://localhost:8080/v1/schema/${COL}"
+```
+
+More field definitions and the session-id rules are in section 5 of [docs/pipeline_workflow.txt](docs/pipeline_workflow.txt).
