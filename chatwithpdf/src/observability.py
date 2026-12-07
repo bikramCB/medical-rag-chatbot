@@ -818,6 +818,157 @@ def summarize_user(user_id: str) -> dict:
     }
 
 
+def paper_key(pdf_url: str) -> str:
+    """Stable identity for one uploaded file path."""
+    text = (pdf_url or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith(("http://", "https://")):
+        return text.split("?")[0]
+    return os.path.normcase(os.path.abspath(text))
+
+
+def remember_user_paper(user_id: str, pdf_url: str, name: str = "", doc_id: str = "") -> dict:
+    """Keep this PDF on the user's paper list. A later open updates the document id."""
+    user_id = normalize_user_id(user_id)
+    if not user_id:
+        raise ValueError("user_id must start with a letter or digit and use only letters, digits, . _ @ -")
+    target = paper_key(pdf_url)
+    if not target:
+        raise ValueError("pdf_url is required")
+    label = (name or "").strip() or Path(pdf_url).name
+    path = _user_path(user_id)
+    with _lock(f"user{user_id}"):
+        current = _read(path) or {"user_id": user_id, "sessions": [], "papers": []}
+        papers = list(current.get("papers") or [])
+        found = False
+        for item in papers:
+            if paper_key(item.get("pdf_url") or "") != target:
+                continue
+            item["pdf_url"] = pdf_url
+            item["name"] = label or item.get("name") or Path(pdf_url).name
+            if doc_id:
+                item["doc_id"] = doc_id
+            found = True
+            break
+        if not found:
+            papers.append({
+                "pdf_url": pdf_url,
+                "name": label,
+                "doc_id": doc_id or "",
+            })
+        current["papers"] = papers
+        _write(path, current)
+    return {"user_id": user_id, "pdf_url": pdf_url, "name": label, "doc_id": doc_id or ""}
+
+
+def list_user_papers(user_id: str) -> dict:
+    """Papers this person uploaded, plus any paper that already has a saved session."""
+    user_id = normalize_user_id(user_id)
+    if not user_id:
+        raise ValueError("user_id must start with a letter or digit and use only letters, digits, . _ @ -")
+    current = _read(_user_path(user_id)) or {"user_id": user_id, "sessions": [], "papers": []}
+    papers = []
+    seen = set()
+
+    def _add(pdf_url: str, name: str, doc_id: str):
+        key = paper_key(pdf_url)
+        if not key or key in seen:
+            return
+        seen.add(key)
+        papers.append({
+            "pdf_url": pdf_url,
+            "name": (name or "").strip() or Path(pdf_url).name,
+            "doc_id": doc_id or "",
+        })
+
+    for item in current.get("papers") or []:
+        _add(item.get("pdf_url") or "", item.get("name") or "", item.get("doc_id") or "")
+    for item in current.get("sessions") or []:
+        _add(item.get("pdf_url") or "", "", item.get("doc_id") or "")
+    return {"user_id": user_id, "papers": papers}
+
+
+def delete_user_paper(user_id: str, pdf_url: str) -> dict:
+    """Remove one paper and every chat session this user has for it.
+
+    Trace files, the session index, the Redis or disk chat history, and the
+    Postgres chat_turns rows for those sessions are deleted. Another user's
+    copy of the same file is left in place.
+    """
+    user_id = normalize_user_id(user_id)
+    if not user_id:
+        raise ValueError("user_id must start with a letter or digit and use only letters, digits, . _ @ -")
+    target = paper_key(pdf_url)
+    if not target:
+        raise ValueError("pdf_url is required")
+    path = _user_path(user_id)
+    with _lock(f"user{user_id}"):
+        current = _read(path) or {"user_id": user_id, "sessions": [], "papers": []}
+        papers = list(current.get("papers") or [])
+        match = next((item for item in papers if paper_key(item.get("pdf_url") or "") == target), None)
+        doc_id = ((match or {}).get("doc_id") or "").strip()
+        removed = []
+        kept = []
+        for item in current.get("sessions") or []:
+            same_path = paper_key(item.get("pdf_url") or "") == target
+            same_doc = bool(doc_id) and (item.get("doc_id") or "") == doc_id
+            if same_path or same_doc:
+                removed.append(item)
+            else:
+                kept.append(item)
+        if match is None and not removed:
+            raise FileNotFoundError(pdf_url)
+        current["papers"] = [item for item in papers if paper_key(item.get("pdf_url") or "") != target]
+        current["sessions"] = kept
+        _write(path, current)
+
+    session_ids = []
+    trace_ids = []
+    for item in removed:
+        session_id = (item.get("session_id") or "").strip().lower()
+        if not _ID_RE.fullmatch(session_id):
+            continue
+        session_ids.append(session_id)
+        index_path = trace_dir() / "sessions" / f"{session_id}.json"
+        index = _read(index_path) or {}
+        for trace_id in index.get("trace_ids") or []:
+            if not isinstance(trace_id, str) or not _ID_RE.fullmatch(trace_id):
+                continue
+            trace_path = _path_for(trace_id)
+            try:
+                if trace_path.is_file():
+                    trace_path.unlink()
+            except OSError as exc:
+                print(f"WARNING: trace {trace_id} was not deleted ({exc}).")
+            trace_ids.append(trace_id)
+        try:
+            if index_path.is_file():
+                index_path.unlink()
+        except OSError as exc:
+            print(f"WARNING: session {session_id} was not deleted ({exc}).")
+        try:
+            from stateless_synthesis import state_delete
+            state_delete("sessions", session_id)
+        except Exception as exc:
+            print(f"WARNING: session history {session_id} was not deleted ({exc}).")
+
+    db_rows = 0
+    try:
+        from trace_db import delete_user_turns
+        db_rows = delete_user_turns(user_id, pdf_url, doc_id, session_ids)
+    except Exception as exc:
+        print(f"WARNING: Postgres rows for {pdf_url} were not deleted ({exc}).")
+    return {
+        "user_id": user_id,
+        "pdf_url": pdf_url,
+        "doc_id": doc_id,
+        "sessions_deleted": len(session_ids),
+        "traces_deleted": len(trace_ids),
+        "db_rows_deleted": db_rows,
+    }
+
+
 def _user_path(user_id: str) -> Path:
     return trace_dir() / "users" / f"{user_id}.json"
 

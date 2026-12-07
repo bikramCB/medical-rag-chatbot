@@ -181,6 +181,38 @@ def upsert_ingest(payload: dict) -> None:
         conn.execute(_INGEST_UPSERT, row)
 
 
+def delete_user_turns(user_id: str, pdf_url: str, doc_id: str = "", session_ids: list | None = None) -> int:
+    """Delete this user's chat rows for one paper. A missing database returns 0."""
+    url = (os.getenv("TRACE_DATABASE_URL") or "").strip()
+    user_id = (user_id or "").strip()
+    if not url or not user_id:
+        return 0
+    try:
+        import psycopg
+    except ImportError:
+        print("WARNING: psycopg is not installed, so chat rows were not deleted from Postgres.")
+        return 0
+    ids = [item for item in (session_ids or []) if item]
+    try:
+        with psycopg.connect(url, connect_timeout=3) as conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM chat_turns
+                WHERE user_id = %s
+                  AND (
+                    pdf_url = %s
+                    OR (%s <> '' AND doc_id = %s)
+                    OR session_id = ANY(%s)
+                  )
+                """,
+                (user_id, pdf_url or "", doc_id or "", doc_id or "", ids),
+            )
+            return int(cursor.rowcount or 0)
+    except Exception as exc:
+        print(f"WARNING: chat rows for {user_id} were not deleted ({exc}).")
+        return 0
+
+
 def upsert_turn(payload: dict) -> None:
     url = (os.getenv("TRACE_DATABASE_URL") or "").strip()
     if not url or not payload.get("trace_id"):

@@ -2,8 +2,11 @@ from flask import Flask, Response, request, jsonify
 from pdf_chatbot_api_format import PaperChatBot, generate_details_for_chatbot, EmbeddingGenerationError, get_prompt
 from observability import (
     bind_request_user,
+    delete_user_paper,
+    list_user_papers,
     normalize_session_day,
     normalize_user_id,
+    remember_user_paper,
     save_feedback,
     schedule_judge,
     summarize_session,
@@ -215,6 +218,8 @@ def chat_endpoint():
     user_id = bind_request_user(raw_user)
     session_day = normalize_session_day(data.get("session_day") or "")
 
+    if not user_id:
+        return jsonify({"error": "Enter a user id before asking a question."}), 400
     if not pdf_url or not query:
         return jsonify({"error": "Missing 'pdf_url' or 'query' in request body"}), 400
 
@@ -231,6 +236,10 @@ def chat_endpoint():
             )
             _store_session(pdf_url, session_id, record, history, query, result.get("answer") or "")
             result["doc_id"] = record.get("doc_id") or ""
+            try:
+                remember_user_paper(user_id, pdf_url, name=Path(pdf_url).name, doc_id=result["doc_id"])
+            except Exception:
+                logger.exception("The paper could not be saved on this user's list.")
             result["study_id"] = record.get("study_id") or ""
             if result.get("trace_id"):
                 try:
@@ -290,6 +299,25 @@ def user_endpoint(user_id):
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
+
+@app.route("/users/<user_id>/papers", methods=["GET", "POST", "DELETE"])
+def user_papers_endpoint(user_id):
+    """This person's uploaded papers. DELETE also removes their chats for that file."""
+    try:
+        if request.method == "GET":
+            return jsonify(list_user_papers(user_id))
+        data = request.get_json(silent=True) or {}
+        pdf_url = (data.get("pdf_url") or "").strip()
+        if request.method == "POST":
+            saved = remember_user_paper(user_id, pdf_url, name=data.get("name") or "", doc_id=data.get("doc_id") or "")
+            return jsonify(saved)
+        deleted = delete_user_paper(user_id, pdf_url)
+        return jsonify(deleted)
+    except FileNotFoundError:
+        return jsonify({"error": "That paper is not on this user's list."}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
 def _read_pdf_bytes(pdf_url: str) -> bytes:
     if os.path.isfile(pdf_url):
         with open(pdf_url, "rb") as handle:
@@ -329,7 +357,7 @@ def scorecard_endpoint():
     raw_user = data.get("user_id") or ""
     if str(raw_user).strip() and not normalize_user_id(raw_user):
         return jsonify({"error": "user_id must start with a letter or digit and use only letters, digits, . _ @ -"}), 400
-    bind_request_user(raw_user)
+    user_id = bind_request_user(raw_user)
 
     try:
         with _document_bot(pdf_url) as (chatbot, _docs, record):
@@ -338,6 +366,16 @@ def scorecard_endpoint():
             card["chunk_count"] = record.get("chunk_count") or 0
             if record.get("study_id"):
                 card["study_id"] = record["study_id"]
+            if user_id:
+                try:
+                    remember_user_paper(
+                        user_id,
+                        pdf_url,
+                        name=Path(pdf_url).name,
+                        doc_id=card.get("doc_id") or "",
+                    )
+                except Exception:
+                    logger.exception("The paper could not be saved on this user's list.")
         return jsonify(card)
     except EmbeddingGenerationError:
         return jsonify({"error": "We apologize, but we were unable to process your document at this time. This may be due to a temporary issue. Please try uploading the document again."}), 503

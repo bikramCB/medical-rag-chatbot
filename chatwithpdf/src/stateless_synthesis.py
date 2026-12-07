@@ -76,6 +76,25 @@ def state_get(namespace: str, key: str) -> Optional[dict]:
     return None
 
 
+def state_delete(namespace: str, key: str) -> None:
+    """Drop one saved session. Redis and the disk copy are both removed."""
+    r_key = _safe_key(namespace, key)
+    client = _get_redis()
+    if client is not None:
+        try:
+            client.delete(r_key)
+        except Exception:
+            pass
+    with _LOCAL_LOCK:
+        _LOCAL_CACHE.pop(r_key, None)
+        path = _STATE_DIR / f"{r_key}.json"
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass
+
+
 def state_set(namespace: str, key: str, value: dict, ttl_seconds: int = 86400) -> None:
     """Persist JSON state by key in Redis (with TTL) or stateless disk fallback."""
     r_key = _safe_key(namespace, key)
