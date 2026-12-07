@@ -694,6 +694,11 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         fast_path = get_prompt("router", "fast_path")
         if normalized_query in fast_path:
             return fast_path[normalized_query]
+        from guardrails import obvious_tool
+        guessed = obvious_tool(query)
+        if guessed in self._VALID_TOOLS:
+            print(f"INFO: Phrasing matched '{guessed}' without the router model.")
+            return guessed
         return self._llm_route(query)
 
     def _llm_route(self, query: str) -> str:
@@ -720,7 +725,21 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
 
     def _create_rewrite_chain(self):
         rewrite_prompt = PromptTemplate.from_template(get_prompt("rewrite", "template"))
-        return rewrite_prompt | self.llm | StrOutputParser()
+        try:
+            limit = int(os.getenv("REWRITE_MAX_TOKENS", "256"))
+        except ValueError:
+            limit = 256
+        try:
+            timeout_s = float(os.getenv("REWRITE_TIMEOUT_S", "20"))
+        except ValueError:
+            timeout_s = 20.0
+        self._rewrite_timeout_s = timeout_s if timeout_s > 0 else 20.0
+        rewriter = self.llm
+        try:
+            rewriter = self.llm.model_copy(update={"max_retries": 0, "request_timeout": self._rewrite_timeout_s})
+        except Exception:
+            rewriter = self.llm
+        return rewrite_prompt | rewriter.bind(max_tokens=max(32, limit)) | StrOutputParser()
 
     def _expand_medical_query(self, standalone_question: str) -> str:
         """Add known medical synonyms and cached MeSH terms, then ask the chat model for any others."""
@@ -740,7 +759,11 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
         enriched = f"{grounded} {' '.join(mesh_additions)}".strip() if mesh_additions else grounded
         try:
             prompt = get_prompt("expand", "template").format(query=enriched)
-            expanded = self._llm_invoke([HumanMessage(content=prompt)], stage_name="expand").content.strip()
+            expanded = self._llm_invoke(
+                [HumanMessage(content=prompt)],
+                stage_name="expand",
+                max_tokens=400,
+            ).content.strip()
             expanded = expanded[:1000].strip()
             if expanded:
                 print(f"Expanded search query: {expanded}")
@@ -1328,14 +1351,15 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             answer = self._summarize_long_doc_with_hierarchy(context_docs, method_instruction)
         return answer, context_docs
 
-    def _llm_invoke(self, messages, stage_name="generate"):
+    def _llm_invoke(self, messages, stage_name="generate", max_tokens=None):
         """Call the chat model, and add its time and token counts to the open trace."""
         from observability import add_usage, stage
+        model = self.llm.bind(max_tokens=max_tokens) if max_tokens else self.llm
         if stage_name:
             with stage(stage_name):
-                response = self.llm.invoke(messages)
+                response = model.invoke(messages)
         else:
-            response = self.llm.invoke(messages)
+            response = model.invoke(messages)
         add_usage(response)
         return response
 
@@ -1345,11 +1369,51 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
             return chain.invoke(payload)
 
     def _rewrite_question(self, query, formatted_history) -> str:
+        from guardrails import accept_rewritten_question, history_needs_rewrite
         from observability import set_rewritten, stage
-        with stage("rewrite"):
-            standalone_question = self.rewrite_chain.invoke({"chat_history": formatted_history, "query": query})
+
+        if not history_needs_rewrite(formatted_history):
+            print("Rewrite skipped: this is the first turn, so the question is already standalone.")
+            set_rewritten(query)
+            return query
+        rewritten = ""
+        try:
+            with stage("rewrite"):
+                rewritten = self._run_bounded(
+                    lambda: self.rewrite_chain.invoke({"chat_history": formatted_history, "query": query}),
+                    getattr(self, "_rewrite_timeout_s", 20.0),
+                )
+        except Exception as exc:
+            print(f"Rewrite skipped after a failed call ({exc}). Using the typed question.")
+            set_rewritten(query)
+            return query
+        standalone_question = accept_rewritten_question(rewritten, query)
+        if standalone_question == (query or "").strip() and (rewritten or "").strip() != standalone_question:
+            print("Rewrite discarded: the model did not return a single standalone question.")
         set_rewritten(standalone_question)
         return standalone_question
+
+    def _run_bounded(self, fn, timeout_s: float):
+        """Run fn on a daemon thread and stop waiting after timeout_s seconds."""
+        import contextvars
+        import threading
+
+        box = {}
+
+        def run():
+            try:
+                box["value"] = fn()
+            except Exception as exc:
+                box["error"] = exc
+
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True)
+        thread.start()
+        thread.join(timeout_s if timeout_s and timeout_s > 0 else 20.0)
+        if thread.is_alive():
+            raise TimeoutError(f"timed out after {timeout_s:.0f}s")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
 
     def _answer_from_retrieval(self, query, formatted_history, prompt_section, prompt_key, human_message, extra_fields=None):
         standalone_question = self._rewrite_question(query, formatted_history)

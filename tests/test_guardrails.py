@@ -41,6 +41,40 @@ def test_quote_model_can_be_turned_off(monkeypatch):
     assert llm_quote_check_needed(checks) is False
 
 
+def test_first_turn_skips_rewrite_and_a_rambling_rewrite_is_dropped():
+    from guardrails import accept_rewritten_question, history_needs_rewrite, obvious_tool
+
+    assert history_needs_rewrite("") is False
+    assert history_needs_rewrite("user: what was the rate?") is True
+    assert obvious_tool("what are the insights from this paper?") == "insights"
+    assert obvious_tool("In the main paper, what was the enrolment rate versus control?") is None
+    original = "Why is that higher?"
+    assert accept_rewritten_question("Why is the EAC enrollment rate higher?", original) == (
+        "Why is the EAC enrollment rate higher?"
+    )
+    assert accept_rewritten_question("Here is the rewritten question: Why is EAC higher?", original) == (
+        "Why is EAC higher?"
+    )
+    assert accept_rewritten_question("x" * 2000, original) == original
+
+
+def test_rerank_deepen_keeps_companions_and_near_misses_only():
+    from guardrails import indexes_to_deepen
+
+    docs = [
+        Doc("abstract", {"doc_role": "main", "element_type": "text"}),
+        Doc("methods", {"doc_role": "main", "element_type": "text"}),
+        Doc("food table", {"doc_role": "main", "element_type": "table"}),
+        Doc("sap page", {"doc_role": "protocol", "element_type": "text"}),
+        Doc("weak supplement", {"doc_role": "supplement", "element_type": "text"}),
+    ]
+    # Best first-window score is 12. Margin 8 keeps prose at 4 or above.
+    # Tables use twice that band. Companions are always deepened.
+    # The abstract is one window, so it has nothing left to score.
+    chosen = indexes_to_deepen(docs, [12.0, 1.0, 0.5, 4.0, -6.0], [0, 2, 3, 2, 1], margin=8)
+    assert chosen == [2, 3, 4]
+
+
 def test_rerank_margin_drops_the_tail_and_keeps_two():
     docs = [Doc("a"), Doc("b"), Doc("c"), Doc("d")]
     ranked = list(zip([10.0, 9.5, 2.0, 1.0], docs))
