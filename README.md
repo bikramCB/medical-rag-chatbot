@@ -4,7 +4,7 @@ Chat over a medical research PDF. The app parses the paper, stores section-aware
 
 This is a reading aid for published papers. It is not a medical device and it does not give clinical advice.
 
-The step-by-step pipeline (parser, embeddings, guardrails, retrieval, and every Python file) is in [docs/pipeline_workflow.txt](docs/pipeline_workflow.txt). Chunk boundaries are in [docs/chunking_strategy.txt](docs/chunking_strategy.txt).
+The step-by-step pipeline (parser, embeddings, guardrails, retrieval, and every Python file) is in [docs/pipeline_workflow.txt](docs/pipeline_workflow.txt). Chunk boundaries are in [docs/chunking_strategy.txt](docs/chunking_strategy.txt). The GCP scale target, and the constraints and tradeoffs of that target, are in [docs/Large_scale_pipeline.txt](docs/Large_scale_pipeline.txt). That file describes a system this repository does not run yet.
 
 ## What it does
 
@@ -56,7 +56,7 @@ Put settings in `chatwithpdf/.env` or `chatwithpdf/src/.env`. The names and defa
 | `TRACE_DATABASE_URL` | Postgres URL. Empty means JSON files only |
 | `REDIS_URL` | Shared session history. Empty means a file under `chatwithpdf/state_store` |
 
-Upload a PDF in the sidebar. The first request parses and indexes it. A later open of the same bytes reuses the Weaviate collection, which is named from the SHA256 of the file.
+Upload a PDF in the sidebar. The sidebar user id is a label stored in the page address, not a login. The first request parses and indexes the file on that same request, so a long paper can hold the call for minutes. A later open of the same bytes reuses the Weaviate collection, which is named from the SHA256 of the file.
 
 ## Layout
 
@@ -64,7 +64,7 @@ Upload a PDF in the sidebar. The first request parses and indexes it. A later op
 chatwithpdf/src/     Flask API, Streamlit page, parsing, retrieval, prompts
 eval/                Trace printers and the offline Ragas run
 tests/               Unit tests that do not need Weaviate
-docs/                Pipeline, chunking rules, and the scale-out sketch
+docs/                Pipeline, chunking rules, and the GCP scale target
 ci-cd/               Dockerfile and the container start script
 papers/              Sample PDFs
 ```
@@ -78,6 +78,12 @@ python eval/run_offline.py
 ```
 
 A `reference_answer` on a row turns on context recall and context precision. `EVAL_LIVE_JUDGE=false` keeps traces and votes and skips the extra model calls.
+
+## Scale target
+
+[docs/Large_scale_pipeline.txt](docs/Large_scale_pipeline.txt) is the design for about 100 to 1,000 concurrent users. It is not deployed. The VM section below is the system that runs.
+
+The binding limits, spelled out in that file: Vertex embed and vision quota caps how many PDFs can be indexed at once, a 1,000-upload burst waits in a queue, chat and Docling run as separate processes, identical PDF bytes are one shared corpus, and the sidebar user string is not an access check. Moving the API onto a second machine before PDFs and traces leave this VM's disks drops data.
 
 ## Deployed VM
 
