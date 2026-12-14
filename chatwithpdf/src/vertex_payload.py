@@ -92,8 +92,14 @@ def apply_repair(request) -> None:
     updated = repair_request_body(bytes(raw))
     if not updated or updated == bytes(raw):
         return
+    # httpx sends request.stream, not request._content. Updating only the
+    # cached bytes leaves Content-Length shorter than the body on the wire,
+    # and h11 aborts with "Too much data for declared Content-Length".
+    # The OpenAI client reports that as "Connection error."
     request._content = updated
     try:
+        from httpx import ByteStream
+        request.stream = ByteStream(updated)
         request.headers["Content-Length"] = str(len(updated))
     except Exception:
         return
