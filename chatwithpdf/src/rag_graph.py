@@ -7,6 +7,21 @@ run to LangSmith. The key never goes into the trace file.
 """
 import os
 import time
+from typing import TypedDict
+
+
+class ChatState(TypedDict, total=False):
+    """One key per channel so a node can update `stopped` and keep the question.
+
+    StateGraph(dict) stores the whole dict in a single channel. Each node
+    return then replaces the state, and the typed question never reaches search.
+    """
+
+    query: str
+    history: list
+    stopped: bool
+    chosen_tool: str
+    payload: dict
 
 
 def configure_langsmith() -> tuple[bool, str]:
@@ -101,7 +116,7 @@ def _compile(bot):
         )
         return {"stopped": True, "payload": payload}
 
-    builder = StateGraph(dict)
+    builder = StateGraph(ChatState)
     builder.add_node("refuse", refuse_node)
     builder.add_node("route", route_node)
     builder.add_node("answer", answer_node)
