@@ -80,10 +80,12 @@ def test_vertex_payload_keeps_the_question_in_the_user_turn():
         },
     )
     apply_repair(request)
-    body = json.loads(request.content.decode("utf-8"))
+    sent = b"".join(request.stream)
+    body = json.loads(sent.decode("utf-8"))
     assert body["messages"][0]["role"] == "user"
     assert "who enrolled" in body["messages"][0]["content"]
-    assert request.headers["Content-Length"] == str(len(request.content))
+    assert sent == request.content
+    assert request.headers["Content-Length"] == str(len(sent))
 
 
 def test_metric_split_matches_the_live_and_offline_plan():
