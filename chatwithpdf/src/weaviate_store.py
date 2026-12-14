@@ -507,10 +507,24 @@ class WeaviateStoreMixin:
             f"{host}/v1/projects/{project}/locations/{location}"
             f"/publishers/google/models/{model}:predict"
         )
+        # A blank query used to be sent as content:"" and Vertex rejected the
+        # whole request. Blank chunks in a paper are skipped so indexing and the
+        # scorecard still finish; a request with no text at all is not sent.
+        kept = []
+        kept_at = []
+        for index, text in enumerate(texts):
+            content = text if isinstance(text, str) else str(text or "")
+            if content.strip():
+                kept.append(content)
+                kept_at.append(index)
+        if not kept:
+            raise EmbeddingGenerationError(
+                "Vertex embedding was not called because the text content is empty."
+            )
         response = requests.post(
             url,
             headers={"Authorization": f"Bearer {credentials.token}"},
-            json={"instances": [{"content": text, "task_type": task_type} for text in texts]},
+            json={"instances": [{"content": content, "task_type": task_type} for content in kept]},
             timeout=60,
         )
         if response.status_code >= 400:
@@ -519,14 +533,14 @@ class WeaviateStoreMixin:
             )
         body = response.json()
         predictions = body.get("predictions") or []
-        vectors = []
+        returned = []
         embed_tokens = 0
         for prediction in predictions:
             embedding = prediction.get("embeddings") or {}
             values = embedding.get("values")
             if not isinstance(values, list) or not values:
                 raise EmbeddingGenerationError("Vertex embedding response did not contain a vector.")
-            vectors.append(values)
+            returned.append(values)
             stats = embedding.get("statistics") or {}
             try:
                 embed_tokens += int(stats.get("token_count") or 0)
@@ -534,13 +548,17 @@ class WeaviateStoreMixin:
                 pass
         try:
             from observability import note_embed_usage
-            note_embed_usage(sum(len(text or "") for text in texts), embed_tokens, task_type)
+            note_embed_usage(sum(len(text or "") for text in kept), embed_tokens, task_type)
         except Exception:
             pass
-        if len(vectors) != len(texts):
+        if len(returned) != len(kept):
             raise EmbeddingGenerationError(
-                f"Vertex returned {len(vectors)} vectors for {len(texts)} texts."
+                f"Vertex returned {len(returned)} vectors for {len(kept)} texts."
             )
+        width = len(returned[0])
+        vectors = [[0.0] * width for _ in texts]
+        for index, vector in zip(kept_at, returned):
+            vectors[index] = vector
         return vectors
 
     def _get_embeddings_from_api(self, texts: List[str], task_type: str = "RETRIEVAL_DOCUMENT") -> List[List[float]]:
