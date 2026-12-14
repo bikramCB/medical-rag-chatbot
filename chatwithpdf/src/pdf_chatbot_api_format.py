@@ -80,10 +80,14 @@ def vertex_chat_model(callbacks=None):
     host = "https://aiplatform.googleapis.com" if location == "global" else f"https://{location}-aiplatform.googleapis.com"
     base_url = f"{host}/v1/projects/{project}/locations/{location}/endpoints/openapi"
 
+    from vertex_payload import apply_repair, thinking_extra
+
     def _attach_bearer(request):
         if not credentials.valid:
             credentials.refresh(AuthRequest())
         request.headers["Authorization"] = f"Bearer {credentials.token}"
+        # Fold a system prompt into the user turn before Vertex reads the body.
+        apply_repair(request)
 
     async def _attach_bearer_async(request):
         # Ragas scores through the async client. Without this hook that client
@@ -98,7 +102,7 @@ def vertex_chat_model(callbacks=None):
         temperature=0.0,
         max_tokens=4096,
         callbacks=callbacks,
-        extra_body={"google": {"thinking_config": {"thinking_budget": 0}}},
+        extra_body=thinking_extra(model),
         http_client=httpx.Client(event_hooks={"request": [_attach_bearer]}, timeout=120),
         http_async_client=httpx.AsyncClient(event_hooks={"request": [_attach_bearer_async]}, timeout=120),
     )
@@ -704,7 +708,7 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
     def _llm_route(self, query: str) -> str:
         """Structured-output router for free-text questions that miss the fast path."""
         try:
-            router = self.llm.with_structured_output(QueryRouter)
+            router = self.llm.with_structured_output(QueryRouter, method="function_calling")
             result = router.invoke([
                 SystemMessage(content=get_prompt("router", "instructions")),
                 HumanMessage(content=query),
@@ -765,7 +769,10 @@ class PaperChatBot(WeaviateStoreMixin, ChunkingMixin):
                 max_tokens=400,
             ).content.strip()
             expanded = expanded[:1000].strip()
-            if expanded:
+            from vertex_payload import expansion_keeps_question
+            if expanded and not expansion_keeps_question(expanded, standalone_question):
+                print("Query expansion discarded: the reply did not contain the question.")
+            if expanded and expansion_keeps_question(expanded, standalone_question):
                 print(f"Expanded search query: {expanded}")
                 return _expand_query_with_biomedical_nern(
                     expanded,

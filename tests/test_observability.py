@@ -45,6 +45,47 @@ class Doc:
         self.metadata = metadata or {}
 
 
+def test_vertex_payload_keeps_the_question_in_the_user_turn():
+    from vertex_payload import apply_repair, expansion_keeps_question, repair_chat_payload, thinking_extra
+    import httpx
+
+    payload = repair_chat_payload({
+        "messages": [
+            {"role": "system", "content": "Answer from the chunks."},
+            {"role": "user", "content": [{"type": "text", "text": "enrolment rate in the EAC arm"}]},
+        ]
+    })
+    assert len(payload["messages"]) == 1
+    assert payload["messages"][0]["role"] == "user"
+    assert "Answer from the chunks." in payload["messages"][0]["content"]
+    assert "enrolment rate in the EAC arm" in payload["messages"][0]["content"]
+    assert thinking_extra("google/gemini-3.5-flash")["google"]["thinking_config"] == {"thinking_level": "minimal"}
+    assert thinking_extra("gemini-2.5-flash")["google"]["thinking_config"] == {"thinking_budget": 0}
+    assert expansion_keeps_question(
+        "Please provide the medical search query you would like me to expand.",
+        "what is the abstract summary of this paper?",
+    ) is False
+    assert expansion_keeps_question(
+        "abstract summary of the trial enrolment",
+        "what is the abstract summary of this paper?",
+    ) is True
+    request = httpx.Request(
+        "POST",
+        "https://example.com/chat/completions",
+        json={
+            "messages": [
+                {"role": "system", "content": "Cite CHUNK ids."},
+                {"role": "user", "content": "who enrolled"},
+            ]
+        },
+    )
+    apply_repair(request)
+    body = json.loads(request.content.decode("utf-8"))
+    assert body["messages"][0]["role"] == "user"
+    assert "who enrolled" in body["messages"][0]["content"]
+    assert request.headers["Content-Length"] == str(len(request.content))
+
+
 def test_metric_split_matches_the_live_and_offline_plan():
     assert metric_names(False, False) == ["faithfulness", "answer_relevancy"]
     assert metric_names(True, False) == ["faithfulness", "answer_relevancy", "context_relevance"]
