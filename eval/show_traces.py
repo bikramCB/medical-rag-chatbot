@@ -91,6 +91,24 @@ def _steps(record: dict) -> str:
     return ", ".join(parts)
 
 
+def _retrieval_line(record: dict, scores: dict) -> str:
+    """Precision@K, Recall@K, and context_relevance on one line."""
+    block = record.get("retrieval_at_k") if isinstance(record.get("retrieval_at_k"), dict) else {}
+    k = block.get("k") or 8
+    precision = block.get("precision_at_k")
+    recall = block.get("recall_at_k")
+    if precision is None:
+        precision = scores.get("precision_at_k")
+    if recall is None:
+        recall = scores.get("recall_at_k")
+    relevance = scores.get("context_relevance")
+    return (
+        f"retrieval: precision@{k}={precision if precision is not None else 'None'} "
+        f"recall@{k}={recall if recall is not None else 'None'} "
+        f"context_relevance={relevance if relevance is not None else 'None'}"
+    )
+
+
 def _chunks(record: dict) -> list[str]:
     rows = record.get("retrieved") or record.get("context") or []
     lines = []
@@ -140,7 +158,9 @@ def render(records: list[dict]) -> str:
                 f"cost_usd: {record.get('cost_usd')}"
             ),
             f"steps: {_steps(record)}",
+            f"asked: {(record.get('rewritten') or record.get('query') or '').strip()}",
             f"top_rerank_score: {record.get('top_rerank_score')}",
+            _retrieval_line(record, scores),
             f"judge: {judge_line}",
             f"scores: {scores}",
             "answer:",

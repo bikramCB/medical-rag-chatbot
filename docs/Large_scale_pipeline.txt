@@ -1,242 +1,439 @@
-To scale your RAG pipeline to handle 100 to 1,000 simultaneous users uploading 200-page PDFs, you must move away from a synchronous, monolithic Flask application and adopt an Event-Driven, Distributed Microservices Architecture on AWS.
-If 1,000 users upload 200-page PDFs simultaneously in your current code, the server’s RAM will instantly max out, the CPU will hit 100% during the unstructured parsing, and the Google Embedding API will block you for rate limits.
-Here is the exact, step-by-step distributed system design using AWS infrastructure, incorporating queues, caching, databases, and your specific AI logic.
-The "User ID + PDF Hash" Deduplication Strategy
-Before detailing the flow, let's answer your question: Yes, you absolutely need both the User ID and the PDF Content Hash, but they serve entirely different purposes.
-The Content Hash (SHA-256): Used to identify the file itself. If 50 different users upload the exact same 200-page clinical trial, you only want to parse, chunk, and embed it once. The Weaviate Vector Database collection name and the S3 file name will be based only on this Hash.
-The User ID: Used for access control and chat history. You will use a Relational Database (PostgreSQL) to create a mapping: User A -> Hash 123 and User B -> Hash 123. When User A asks a question, the system looks up their User ID, finds they have access to Hash 123, retrieves their specific Chat History, and queries the Weaviate collection for Hash 123.
+Target design for running this medical RAG pipeline at about 100 to 1,000 concurrent users, including bursts of 200-page PDFs.
 
-Step-by-Step Distributed Pipeline Execution
-Phase 1: Upload, Hashing, and Storage (The Web Tier)
-Goal: Accept the files instantly without crashing the web servers.
-Step 1.1: User Upload via Load Balancer
-The user uploads the PDF via your UI. The request hits an AWS Application Load Balancer (ALB), which routes the request to an available Web Server running on Amazon ECS (Elastic Container Service) Fargate. These web servers run your Flask/FastAPI app using Gunicorn.
-Step 1.2: Streaming Hash Calculation
-Instead of loading the entire 200-page PDF into RAM (io.BytesIO) as your old code did, the Web Server calculates the SHA-256 hash in chunks as the file streams in.
-Step 1.3: Database Lookup (Amazon RDS - PostgreSQL)
-The Web Server queries the Amazon RDS (PostgreSQL) database: Does this SHA-256 hash already exist in the Documents table?
-Scenario A (Cache Hit): The document was uploaded by someone else previously. The system simply adds a row to the User_Documents mapping table linking the User_ID to the existing Hash. The user can chat instantly.
-Scenario B (Cache Miss): This is a brand new PDF. Proceed to 1.4.
-Step 1.4: Raw File Storage (Amazon S3)
-The Web Server saves the raw PDF file to an Amazon S3 Bucket (e.g., s3://my-rag-raw-pdfs/<SHA-256-hash>.pdf).
-Step 1.5: Enqueue the Job (Amazon SQS)
-The Web Server creates a message payload containing the S3_URI and the Hash, and pushes it to an Amazon SQS (Simple Queue Service) queue named pdf-processing-queue.
-The Web Server immediately returns a 202 Accepted response to the UI with a job_id. The Web Server is now free to handle the next user.
+This file is the scale-out target. It is not what the repository runs. docs/pipeline_workflow.txt describes the code that runs today: one Flask process, Streamlit beside it, Docling and MedCPT in that same process, uploads and traces on local disk, optional Redis, and optional Postgres.
 
-Phase 2: Asynchronous ETL and Parsing (The Worker Tier)
-Goal: Process heavy PDFs in the background without affecting the live Chat API.
-Step 2.1: Workers Pull from SQS
-A separate fleet of backend worker containers (also on AWS ECS) continuously monitors the SQS Queue. When 1,000 uploads happen, the queue fills up. AWS Auto Scaling detects the large queue and automatically spins up 50 or 100 worker containers. A worker pulls a message from the queue and downloads the PDF from S3 into its local memory.
-Step 2.2: Status Update (Amazon ElastiCache - Redis)
-The worker updates Amazon ElastiCache (Redis) setting the key job_<job_id> to "Status": "Parsing". The UI periodically polls this Redis cache (or uses WebSockets) to show the user a loading bar.
-Step 2.3: Layout-Aware Parsing (unstructured.io)
-The worker runs your partition_pdf(strategy="fast") logic. Because this is happening on isolated worker nodes, if a 200-page PDF consumes 8GB of RAM, it only affects that specific worker container, keeping the rest of your system stable.
-Step 2.4: Intelligent AI Chunking Logic
-The worker executes your proprietary chunking logic exactly as written:
-Iterates through elements.
-Creates chunks up to the 600-token limit.
-Page Awareness: Flushes the buffer when page_number changes.
-Semantic Overlap: Takes the last 2 lines of Page 1 and prepends them to Page 2 (global_last_text_overlap) to ensure semantic continuity across page breaks.
-Phase 3: Embedding and Vector DB Indexing
-Goal: Generate vectors safely and store them for retrieval.
-Step 3.1: Chunk Storage (Optional but recommended)
-The worker saves the raw chunks (as JSON) back to S3. This ensures if the embedding API fails, you don't have to re-run the heavy parsing step.
-Step 3.2: Rate-Limited Embedding Generation
-The worker sends the chunks to the Google Generative AI API (models/text-embedding-004).
-The Problem: 1,000 users * 200 pages = millions of chunks. Google will rate-limit you.
-The AWS Solution: The worker uses a strict Exponential Backoff and Jitter algorithm. If Google returns an HTTP 429 (Too Many Requests), the worker sleeps for 2 seconds, then 4, then 8, up to 60 seconds, preventing the pipeline from failing.
-Step 3.3: Dynamic Vector Insertion (Weaviate on AWS)
-Instead of local Weaviate, you connect to a managed Weaviate Cloud cluster (or self-hosted Weaviate on Amazon EKS).
-The worker uses collection.batch.dynamic() to bulk-insert the Text + Metadata + Google Vectors into a collection named after the SHA-256 Hash.
-Step 3.4: Job Completion
-The worker updates the PostgreSQL database setting the Document status to READY. It updates the Redis cache to COMPLETED. The UI sees this and notifies the user: "Your document is ready to chat!"
-
-Phase 4: The Chat Interface & Real-Time Retrieval
-Goal: Fast, accurate, hallucination-free AI chat using the processed vectors.
-Step 4.1: The User Query (API Gateway -> Web Server)
-The user types: "What are the limitations of this methodology?" The request hits the Web Server with the User_ID, Document_Hash, and Query.
-Step 4.2: Session Management (Amazon ElastiCache)
-In your old code, you used chatbot_cache = {} inside the Flask memory. This is fatal in a distributed system because User A's request might hit Server 1, and their next request might hit Server 2.
-New Logic: The Web Server retrieves the user's Chat History from PostgreSQL or Redis.
-Step 4.3: The Deterministic Semantic Router
-The Web Server passes the query to your _direct_route() logic.
-It normalizes the text.
-It matches it to your _ROUTER_MAP. In this case, it detects the word "limitations" and routes the logic to the limitations_extractor tool.
-Step 4.4: AI Query Rewriting
-If there is chat history, the Web Server passes the history and the query to Meta Llama 4 (hosted on AWS Bedrock or an EC2 instance).
-Logic: It uses the rewrite_chain to transform "What are the limitations?" into a standalone vector query: "What are the limitations of the XYZ methodology described in the document?"
-Step 4.5: Hybrid Search & RRF (Weaviate)
-The Web Server converts the standalone query into a vector using the Google API. It sends this query vector to Weaviate.
-AI Logic: Weaviate executes Hybrid Search. It runs a BM25 Keyword search AND a Dense Vector Cosine Similarity search concurrently.
-It combines both lists using Reciprocal Rank Fusion (RRF), heavily boosting chunks that appear high on both lists. It returns the top k=20 chunks.
-Step 4.6: LLM Generation (Strict Grounding)
-The Web Server takes the top 20 chunks and formats them into the strict limitations_extractor system prompt (e.g., ### Chunk ID: CHUNK_0 \n [Text]).
-It sends this prompt to Meta Llama 4.
-AI Logic: The LLM is forced by the prompt to ignore outside knowledge and output a bulleted list of limitations, citing the chunk IDs (e.g., * Sample size was small [CHUNK_4]).
-Step 4.7: Citation Post-Processing & Response
-The Web Server intercepts the LLM output.
-It uses Regex to find [CHUNK_4].
-It looks up CHUNK_4 in the retrieved Weaviate metadata, extracts page_number: 12.
-It replaces [CHUNK_4] with [p. 12].
-The final, cleaned JSON response is returned via the ALB back to the user's UI. The chat history is saved to PostgreSQL asynchronously.
-Summary of the Data Flow
-Upload: UI → ALB → ECS Web Server → S3 (Raw PDF).
-Queue: ECS Web Server → SQS (Job Payload).
-Status: ECS Web Server → Redis (Status: Queued).
-ETL: ECS Worker pulls from SQS → Downloads from S3 → unstructured.io chunking.
-AI Embeddings: ECS Worker → Google GenAI API (with Exponential Backoff).
-Vector DB: ECS Worker → Weaviate Cluster (Inserts vectors/metadata).
-Finalize: ECS Worker → Updates PostgreSQL & Redis (Status: Ready).
-Chat: UI → ALB → ECS Web Server → Redis (Get History) → Router/Rewriter → Weaviate (Hybrid Search) → Llama 4 (Generation) → Regex Citation Mapping → Returns Answer.
+The deploy today is one VM. ci-cd/redeploy.sh builds one rag-app container, a Postgres 16 container on the same Docker network, and Docker volumes for uploads, scorecards, bundles, session state, and traces. Weaviate and Vertex are outside that compose. Splitting the process before moving those volumes off the VM will drop traces and PDFs on whichever replica does not have the disk.
 
 
+0. What this design keeps from the current code
+
+These behaviors stay. The scale work wraps them. It does not replace the retrieval logic.
+
+    Content identity is the SHA-256 of the PDF bytes. Two users who upload the same file share one Weaviate corpus. Deleting a paper from one user's library does not delete that corpus. This is safe for published papers. It is the wrong isolation model for a private or patient document: the same bytes are one corpus, and library membership is the only wall.
+    Chat retrieval stays hybrid: Vertex text-embedding-004 (RETRIEVAL_QUERY) plus Weaviate BM25, fused with HybridFusion.RANKED, then ncbi/MedCPT-Cross-Encoder, then Gemini with CHUNK ids, then the deterministic checks in guardrails.py and stats_audit.py.
+    Query expansion stays layered: local synonyms, MeSH, the expand prompt, then biomedical_nern.py. NERN_EXTERNAL calls RxNorm and NCBI only for name-like tokens the local registry missed.
+    Whole-paper tools (summary, abstract, methodology, key findings, title, description) read the paper's chunks. They do not run hybrid search. Reference extraction reads the reference chunks only.
+    Study bundles keep study_id and doc_role. Companion search stays a second hybrid query, k=4, on the supplement or protocol.
+    The quote check stays on the chat path only when a number is missing (QUOTE_CHECK_LLM=risk). Ragas stays off the answer path.
+    Prompts stay in prompts.yml. The router fast path stays an exact lookup before Gemini.
+
+Vertex AI Vector Search is not the vector store in this design. The chat path needs BM25 and vector search together, plus filters on section, study_id, and doc_role. That is the Weaviate collection this code already builds.
 
 
+1. Two runtimes, two ready states
+
+Day one has two deployable processes, plus the UI.
+
+    Chat and retrieval API. Stateless HTTP. Auth, session and bundle routing, rewrite, expansion, hybrid search, rerank, grounding, streaming or JSON answers, highlight, feedback. No Docling. No figure vision. No scorecard LLM. No Ragas.
+    Ingest worker. One PDF at a time per instance. Pulls a job, parses, chunks, embeds, then enriches. Scale on queue depth, with a hard max so Vertex quota stays the limit.
+    UI. A thin client. Streamlit can stay for a while. It talks HTTP to the API and holds no corpus.
+
+Enrichment is a second stage on the same worker, not a third fleet. The API exposes two statuses:
+
+    searchable        chunks are in Weaviate and chat can run
+    scorecard_ready   figure text, scorecard, appraisal, and live evidence have finished
+
+When the queue is deep, new jobs still run parse, chunk, and embed. Figure vision, appraisal, and live evidence wait. Chat never waits on them. A paper can be searchable before figure chunks exist, so questions about a figure are weaker until stage B inserts those chunks. A third fleet (eval and live evidence only) is justified after judge and external-API volume show up in the metrics, not before.
+
+Tradeoff: two processes are one deploy and one queue to operate. The cost is a late scorecard, and figure recall that arrives after the first chat is allowed. Three fleets would isolate that delay and triple the release and autoscaling surface before the queue exists.
+
+Ragas (eval_judge.py) and offline golden runs (eval/run_offline.py) use a low-priority subscription on the same queue, or a separate topic once they compete with ingest. They never share the chat process.
 
 
-Phase 5: Monitoring & Troubleshooting Architecture
-In a monolithic app (like running Flask on your laptop), you can just look at the terminal to see errors. In AWS, your application is running across multiple ephemeral containers (ECS). If a container crashes, it is destroyed, and the logs die with it. Therefore, we must decouple logging from the compute instances.
-Step 5.1: Centralized Logging (Amazon CloudWatch Logs)
-The Logic: Every single print statement and logger.error() in your Python code must be captured centrally.
-How it works: You configure your AWS ECS Fargate tasks (both the Web Servers and the Asynchronous Workers) to use the awslogs log driver. Every log generated by your Python code is streamed in real-time to Amazon CloudWatch Log Groups.
-Best Practice: Update your Python logger to output logs in JSON format. Instead of logger.error("Failed to parse PDF"), log {"event": "pdf_parse_failed", "user_id": "123", "hash": "abc...", "error": "MemoryError"}. This allows you to easily search and filter logs using CloudWatch Logs Insights.
-Step 5.2: Distributed Tracing (AWS X-Ray)
-The Logic: When a user uploads a PDF, the request touches the Load Balancer, the Web Server, the SQS Queue, the Worker, the Google API, Weaviate, and the Database. How do you track a single user's request across all these different machines?
-How it works: You implement AWS X-Ray (or OpenTelemetry).
-When a request hits the AWS Application Load Balancer, AWS injects a unique Trace ID (e.g., Trace-ID: 1-67891233-abcdef).
-Your Web Server attaches this ID to the payload sent to the SQS Queue. The Worker picks it up and continues logging with that same ID.
-Troubleshooting Value: In the AWS X-Ray console, you can search a user's Trace ID and see a visual "Waterfall" graph showing exactly how many milliseconds were spent at each step. If the pipeline took 5 minutes, X-Ray will show you that 4.9 minutes were spent waiting on the Google Embedding API.
-Step 5.3: The Safety Net (Amazon SQS Dead-Letter Queues - DLQ)
-The Logic: What happens if a user uploads a corrupted PDF? The ECS Worker will pull the message from the queue, try to parse it with unstructured, and crash. SQS will notice the worker died and put the message back in the queue. Another worker will pick it up and crash. This is an infinite loop that will destroy your system.
-How it works: You configure a Dead-Letter Queue (DLQ). You set a rule: "If a PDF fails processing 3 times, remove it from the main queue and put it in the DLQ."
-Troubleshooting Value: You set up an AWS CloudWatch Alarm that triggers an email/Slack alert whenever MessagesVisible > 0 in the DLQ. You can then inspect the exact PDF that caused the crash without it blocking the other 999 users.
-Step 5.4: Key Metrics & Alarms (Amazon CloudWatch)
-You must monitor the vital signs of your infrastructure. You will set up dashboards and alarms for:
-SQS Queue Depth (ApproximateNumberOfMessagesVisible): If this number goes above 100, your Auto Scaler adds more ECS Workers. If it goes above 1,000, trigger a critical Slack alert—your workers are too slow.
-ECS Memory Utilization: Because unstructured.partition_pdf is highly RAM-intensive, monitor worker memory. If it consistently hits 95%, you need to provision larger Fargate containers (e.g., 16GB RAM instead of 8GB) to prevent Out-Of-Memory (OOM) kills.
-HTTP 429 Errors (Too Many Requests): Monitor how often the Google GenAI API or your Meta Llama 4 endpoint throttles you. If high, you need to increase your exponential backoff sleep times or request a quota increase.
-Real-World Troubleshooting Workflows
-If you get a complaint that the system is broken, here is exactly how you troubleshoot it step-by-step using this architecture:
-Scenario A: The user uploads a 200-page PDF, but the UI is stuck at "Processing..." for 20 minutes.
-Check the Queue: Go to the AWS SQS Console. Check the pdf-processing-queue. Is the queue backed up with thousands of messages?
-Fix: Check if Auto Scaling is working. You might need to increase your maximum allowed worker containers.
-Check the DLQ: Is the user's PDF hash sitting in the Dead-Letter Queue?
-Action: If yes, it means the worker crashed 3 times trying to process it.
-Check CloudWatch Logs: Search the DLQ message's Trace ID or Document Hash in CloudWatch Logs Insights.
-Discovery: You see a Python stack trace: MemoryError thrown by unstructured.
-Fix: The 200-page PDF was too complex (e.g., highly dense tables). You must allocate more RAM to your ECS Worker task definition and replay the message from the DLQ.
-Scenario B: The user asks a question, but gets a HTTP 500 "Internal Server Error" (Your try/except block caught a fatal error).
-Check the Load Balancer (ALB) Logs: Verify the request actually reached your Web Server.
-Check Web Server CloudWatch Logs: Search for the User ID.
-Analyze the Trace: You see the log: ERROR: Weaviate client is not ready.
-Reasoning: The Web Server tried to perform the Hybrid Search, but Weaviate timed out.
-Fix: Check your Weaviate cluster health in AWS. The cluster might be overwhelmed by the 1,000 simultaneous hybrid searches. You need to scale up your Weaviate nodes or increase your database connection timeout limits.
-Scenario C: The chatbot responds, but the citations are hallucinated or missing.
-Check LLM Inputs/Outputs in Logs: Your pipeline relies heavily on Prompt Engineering (e.g., Cite using [CHUNK_ID]). If Llama 4 ignores this, the Regex logic (re.sub) fails.
-Action: Temporarily enable debug logging to print the exact prompt sent to Llama 4 and the exact raw string it returned.
-Discovery: You notice Llama 4 updated its behavior and is outputting (Chunk 4) instead of [CHUNK_4].
-Fix: Update your Python Regex pattern (citation_pattern = r'\[((?:CHUNK...)') to handle the new format, and deploy an update to your Web Servers.
-Scenario D: "EmbeddingGenerationError" triggers frequently.
-Check Logs: You see Failed to get embeddings... after multiple retries in CloudWatch.
-Reasoning: 1,000 users triggered the workers to hit the Google API simultaneously. Google blocked the requests, and your 3-retry loop was exhausted.
-Fix:
-Increase retries from 3 to 10 in your _get_embeddings_from_api function.
-Implement true Exponential Backoff: time.sleep((2 ** attempt) + jitter).
-Contact Google Cloud Support to increase your TPM (Tokens Per Minute) quota for text-embedding-004.
+2. GCP services
+
+Region for Vertex embeddings in this repo is us-central1 (VERTEX_LOCATION). Put Cloud SQL, Memorystore, Weaviate, and the Cloud Run services in that same region. Chat and vision models use VERTEX_CHAT_LOCATION / VERTEX_VISION_LOCATION, which default to global. Egress to Vertex stays on the Google network.
+
+    Role                         Service                                      Notes
+    ---------------------------- -------------------------------------------- ----------------------------------------------------------------
+    Edge                         External Application Load Balancer           One hostname. Path split for UI and API. Cloud CDN only if the UI becomes static files.
+    Edge abuse limits            Cloud Armor                                  Per-IP limits on upload and chat. This is not the Vertex quota limiter.
+    Identity                     Identity Platform                            Replaces the sidebar user string. user_id in the query string is not an authorization check.
+    Chat API                     Cloud Run service                            Min instances 1. 4 to 8 vCPU, 8 to 16 GiB, so MedCPT stays loaded. Concurrency about 10 to 20 per instance. Request timeout 120 seconds.
+    UI (interim)                 Cloud Run service, current Streamlit         Low max instances. Session affinity. Replace when concurrent sessions, not PDF size, are the problem. Streamlit holds a Python session per browser.
+    UI (later)                   Cloud Run or Firebase Hosting                Static or SSR client. Answers over chunked HTTP or SSE. No corpus in the browser process.
+    Ingest workers               Cloud Run worker pool                        Pull subscriber. Concurrency 1. 8 vCPU, 16 to 32 GiB. Min instances 0, max set by the embed budget below. No HTTP request timeout, so a 200-page Docling run can finish.
+    Ingest fallback              GKE Autopilot                                Same container, if one paper needs more than 32 GiB or a GPU. Do not start here.
+    Job queue                    Pub/Sub topic pdf-ingest                     Push is a poor fit: a 200-page job can exceed the 10 minute ack deadline. Workers pull and extend the ack. Dead-letter topic after 5 delivery attempts.
+    Eval queue                   Pub/Sub topic eval-jobs                      Low priority. Same worker pool with a smaller max, or a later dedicated pool.
+    Cache, locks, limits         Memorystore for Redis                       Standard tier, same VPC. REDIS_URL already switches the code. Separate key prefixes for cache and locks. No volatile eviction on lock keys.
+    PDF and derived files        Cloud Storage                                Bucket raw-pdfs and bucket derived (parsed JSON, highlighted PDFs, scorecard JSON). Object name is the SHA-256. Uniform bucket-level access. Lifecycle on derived highlights.
+    Rows                         Cloud SQL for PostgreSQL 16                 Matches the rag-postgres image. Private IP. TRACE_DATABASE_URL points here and this becomes the record, not a copy of a JSON file.
+    Vectors                      Weaviate on GKE, or Weaviate Cloud           Private link into the VPC. HNSW, cosine, vectorizer none, caller-supplied vectors. Same client pin as today (weaviate-client 4.18 up to but not including 4.25 while the server is 1.27).
+    Chat and vision              Vertex AI Gemini                            VERTEX_CHAT_MODEL and VERTEX_VISION_MODEL. ADC via the Cloud Run service account. No API key in the image.
+    Embeddings                   Vertex AI text-embedding-004                us-central1. Task types RETRIEVAL_DOCUMENT and RETRIEVAL_QUERY stay as they are.
+    Reranker                     In the chat Cloud Run service                ncbi/MedCPT-Cross-Encoder, int8 on CPU, as weaviate_store.py does now. It does not belong on the ingest worker.
+    Secrets                      Secret Manager                               DB URL, Weaviate key, Redis URL. The Cloud Run service account reads them. .env stays off the image.
+    Images                       Artifact Registry                            rag-api and rag-ingest from the same Dockerfile with different commands, or one image and two entrypoints.
+    Logs                         Cloud Logging                                JSON logs. Fields: trace_id, user_id, content_hash, job_id, stage.
+    Traces                       Cloud Trace                                  OpenTelemetry. The existing uuid trace_id is the client span. Propagate it on the Pub/Sub message.
+    Metrics and alarms           Cloud Monitoring                            Below, section 8.
+    Fixed egress IP              Cloud NAT                                    RxNorm, NCBI, Crossref, ClinicalTrials.gov, and OpenAlex quota by caller IP. One NAT for the workers so a scale-out does not look like a new client every instance.
+    Network                      VPC, Direct VPC egress for Cloud Run         Memorystore, Cloud SQL, and Weaviate have private IPs only. No public Weaviate as in the current default (WEAVIATE_HTTP_SECURE false, empty API key).
+
+AlloyDB is a later swap for Cloud SQL if trace and chunk-metadata read p95 stays high after indexes and a read replica. It is not part of the first move.
+
+Tradeoffs in this map:
+
+    Cloud Run for chat, with a minimum of one instance. MedCPT stays warm, so a question avoids a model-load stall and an extra network hop. Idle CPU and RAM are the bill. A separate rerank service is the right split if the API must scale on a GPU or if the cross-encoder RAM pushes the chat pod past 16 GiB.
+    Cloud Run worker pool, minimum zero, concurrency 1. One PDF's Docling RAM cannot take down chat, and a 200-page job is not cut off by an HTTP request timeout. The first job after idle pays the Docling model load. Past 32 GiB, or when a GPU is required, the same image moves to GKE Autopilot. Starting on GKE would spend the ops cost before that limit is real.
+    Pub/Sub pull, with the worker extending the ack. A parse longer than 10 minutes can finish. The worker must renew the ack or Pub/Sub redelivers. Push to Cloud Run is simpler and will redeliver a long PDF mid-parse.
+    Memorystore Standard. Failover keeps the cache and the locks. It costs more than Basic, and a failover can drop the command in flight. Cache loss only causes a miss. Lock loss is safe because the job row is the idempotency record.
+    Cloud SQL, not AlloyDB. Same major version as the VM's Postgres 16, private IP, one replica later. AlloyDB waits on a measured read p95.
+    Weaviate stays. Hybrid BM25 plus vectors plus metadata filters are the retrieval this code runs. Operating Weaviate is the price. Vertex AI Vector Search would drop the BM25 half.
+    Streamlit on Cloud Run is the current page with a low instance cap and session affinity. It will not hold 1,000 browser sessions. Replacing it is a UI project, scheduled after the API returns 202.
+    One Cloud NAT address. External hosts see a stable caller. That address is also a single quota bucket: every worker shares the NCBI and RxNorm allowance.
+    Always-on cost. Load balancer, Memorystore, Cloud SQL, Weaviate, NAT, and one warm chat instance cost money at zero users. The single VM remains the cheaper deployment until concurrency or disk coupling is the actual problem.
 
 
+3. Data model
+
+3.1 Object storage
+
+Keys:
+
+    gs://<raw-bucket>/<sha256>.pdf
+    gs://<derived-bucket>/<sha256>/<pipeline_version>/chunks.jsonl
+    gs://<derived-bucket>/<sha256>/<pipeline_version>/scorecard.json
+    gs://<derived-bucket>/<sha256>/highlight/<citation-set-hash>.pdf
+
+The API streams the upload into GCS and hashes in chunks. It does not hold the PDF in a BytesIO the way PaperChatBot._construct does today. chunks.jsonl is the checkpoint: a failed embed retries from this file and does not re-run Docling.
+
+3.2 Postgres
+
+Cloud SQL holds the operational rows. The JSON files under TRACE_DIR and state_store stop being the record once two API instances exist.
+
+    documents
+        content_hash, pipeline_version, status, parser, gcs_uri, byte_size, error, updated_at
+        unique (content_hash, pipeline_version)
+        status: queued, parsing, embedding, searchable, enriching, scorecard_ready, failed
+
+    user_documents
+        user_id, content_hash, display_name, created_at
+        unique (user_id, content_hash)
+        This is the library. It is the access check. Weaviate is not filtered by user_id.
+
+    studies
+        study_id, content_hash, doc_role, bundle_hash
+
+    jobs
+        job_id, content_hash, pipeline_version, stage, attempts, trace_id, leased_until
+
+    chat_turns
+        The columns trace_db.py already writes: user_id, session_day, doc_id, route, tokens, cost, vote, judge scores, top_rerank_score, plus trace_id and the answer payload.
+
+    pdf_ingests
+        The columns already written for an ingest: content_hash, cache_hit, parser, spans, costs.
+
+    sessions
+        session_id, user_id, content_hash, turns
+        Replaces the Redis-or-JSON session blob as the durable history. Redis may cache the last turns.
+
+3.3 Weaviate
+
+Today each PDF is its own collection, named from the hash. That is correct while the corpus is small. At thousands of papers, one HNSW index per file costs more memory than the vectors do.
+
+Target, when collection count becomes the pain:
+
+    One collection, vectorizer none, HNSW cosine, the same properties as _setup_weaviate_schema.
+    Weaviate multi-tenancy with tenant id = content_hash.
+    Every search passes that tenant. study_id and doc_role stay properties for the bundle filter.
+    user_id is not a tenant and not a filter. Sharing a trial across users is the point of the hash.
+
+Replication factor 2 when chat p95 shows Weaviate node loss, not on the first deploy. A read replica of Cloud SQL waits on the same evidence.
+
+Tradeoff: one collection per PDF matches the code and the VM. It becomes the memory cost at thousands of papers, because each collection is its own HNSW index. Multi-tenancy fixes that and requires a reindex. Weaviate server 1.27 and weaviate-client below 4.25 stay pinned together. Client 4.25 refuses server 1.27. A server upgrade and a client bump happen in one change, or the API cannot connect.
+
+user_id is not the tenant. Partitioning by user would copy every shared trial once per user and throw away the hash dedup. The access check is the user_documents row. A signed highlight URL is minted only after that check, with a short lifetime, because the object key is the shared hash and the URL itself carries no user.
+
+3.4 Redis key prefixes
+
+Memorystore. TTLs differ on purpose. Lock and idempotency keys are not in a volatile cache policy.
+
+    lock:ingest:<content_hash>:<pipeline_version>     lease, 900 seconds, refreshed by the worker. Matches the current shared_document_lock lease.
+    cache:embed:query:<model>:<text-hash>             query vectors, 24 hours
+    cache:mesh:<term>                                 MeSH synonyms, 7 days
+    cache:rxnorm:<token>                              including empty results, 7 days
+    cache:rerank:<pipeline_version>:<content_hash>:<rewritten-query-hash>:<tool>
+    cache:job:<job_id>                                status mirror for the UI poll, 24 hours
+    ratelimit:vertex:embed                            token bucket, shared by all workers
+    ratelimit:vertex:vision
+    ratelimit:vertex:chat
+    ratelimit:host:<hostname>                         RxNorm, NCBI, Crossref, ClinicalTrials.gov, OpenAlex
+    ratelimit:user:<user_id>                          chat and upload
+
+Rerank cache key uses the rewritten standalone question, the tool name, the content hash, and the pipeline version. A hash of the raw follow-up ("why is that?") misses. Final medical answers are not cached by semantic similarity. Nearby questions about a different arm or subgroup must not reuse a grounded quote.
+
+Tradeoff: an exact key misses more often than a semantic cache, and follow-ups miss entirely unless the rewritten question is the key. A semantic cache of the answer would raise the hit rate and can attach a citation from the wrong subgroup. That miss is preferred.
+
+pipeline_version changes when chunking, the embedding model, or the schema properties change. The current code deletes a collection when the description names a different embedding model. The version makes that an explicit re-ingest instead of a surprise delete.
 
 
+4. Upload path
+
+    Browser sends the PDF to the load balancer.
+    Identity Platform sets user_id. The API rejects the request when the token is missing.
+    The API streams the body to a temp GCS object and computes SHA-256 in 1 MB chunks.
+    Cloud SQL lookup on (content_hash, pipeline_version).
+
+    Hit, status searchable or scorecard_ready:
+        Insert user_documents if this user has no row.
+        Return 200 with content_hash and status. No worker runs.
+
+    Miss, or status failed:
+        Copy the temp object to gs://<raw-bucket>/<sha256>.pdf.
+        Insert documents and jobs inside one transaction.
+        Publish one Pub/Sub message: content_hash, pipeline_version, gcs_uri, job_id, trace_id.
+        SET cache:job:<job_id> to queued.
+        Return 202 with job_id, content_hash, status queued.
+
+    Same hash already queued or parsing:
+        Insert user_documents.
+        Return 202 with the existing job_id. A second message is not published.
+
+The UI polls GET /jobs/<job_id>, which reads Redis and falls back to Cloud SQL. It does not call /scorecard and hold a 600 second HTTP request.
+
+Highlight reads the PDF from GCS, paints boxes with the current pypdf path in highlight_pdf.py, writes the highlighted file to the derived bucket, and returns a short-lived signed URL.
 
 
+5. Ingest worker
 
-Phase 1: Upload, Hashing & Storage (Web Tier)
+The worker pulls one message. It takes lock:ingest:<hash>:<version>. If the documents row is already searchable for this version, it acks and returns.
 
-User uploads PDF → hits AWS Application Load Balancer (ALB)
-ALB routes request to a Flask/FastAPI Web Server on AWS ECS Fargate
-Web Server calculates SHA-256 hash by streaming the file in chunks (no full RAM load)
-Web Server queries Amazon RDS (PostgreSQL) to check if the hash already exists
+Stage A, required:
 
-Cache Hit → Map User ID to existing hash in DB; user can chat immediately
-Cache Miss → Continue below
+    Download the PDF from GCS to a local temp file. Delete it in a finally block.
+    Docling, with the same text-layer check and TableFormer mode as chunking.py. Unstructured hi_res stays the fallback and still does not describe figures.
+    Chunk with the current rules (600-token target, page flush, overlap). Stamp concept_ids from the local registry in biomedical_nern.py. That stamp does not call the network.
+    Write chunks.jsonl to GCS.
+    Embed through the shared Vertex token bucket. On 429, the worker waits on the bucket. It does not open more parallel embed calls.
+    Batch-insert into the Weaviate tenant for this hash.
+    Set documents.status = searchable. Publish the job status. Ack is still held.
 
+Stage B, dropped first under backpressure:
 
-Save raw PDF to Amazon S3 as <SHA-256-hash>.pdf
-Push a job message (S3 URI + Hash) to Amazon SQS (pdf-processing-queue)
-Return 202 Accepted + job_id to the UI instantly
+    Figure vision, FIGURE_VISION_WORKERS, through the vision token bucket.
+    Scorecard and appraisal (evidence.py, appraisal.py).
+    Live evidence (live_evidence.py): Crossref, ClinicalTrials.gov, OpenAlex, and the other lookups that code already makes.
+    Set documents.status = scorecard_ready.
 
+A crash before searchable returns the message. Delivery attempt 5 lands on the dead-letter topic and sets status failed. The PDF remains in GCS. Replay is a new publish of the same hash and version. Stage A is idempotent: the worker deletes the tenant's objects for this version before insert, or inserts with deterministic ids from chunk_index.
 
-Phase 2: Async ETL & Parsing (Worker Tier)
-
-ECS Worker containers continuously poll the SQS queue
-AWS Auto Scaling spins up more workers based on queue depth
-Worker downloads the PDF from S3 into local memory
-Worker updates Redis (ElastiCache) → job_<id>: "Parsing" (UI shows loading bar)
-Worker runs partition_pdf(strategy="fast") via unstructured.io
-Worker executes chunking logic:
-
-Chunks text up to 600-token limit
-Flushes buffer on page number change
-Prepends last 2 lines of previous page to next page (semantic overlap)
+Figure vision and live evidence are not on the chat critical path. Pre-resolving canonical ids belongs in stage B, stored on the chunk or the scorecard, so chat-time NERN calls shrink. Chat-time RxNorm and MeSH stay as a fallback with the Redis cache and a short timeout.
 
 
+6. Chat path
+
+The API does not construct a PaperChatBot by reading a local path, and it does not load 10,000 chunks into the process for a retrieval question.
+
+    Resolve the session from Cloud SQL, with the last turns cached in Redis.
+    Authorize: user_documents must contain (user_id, content_hash) and documents.status must be at least searchable. Otherwise 409 with the job status.
+    Input refusal and the router run as they do now. Fast path still skips Gemini.
+    Follow-ups call the rewrite chain. REWRITE_TIMEOUT_S stays 20 seconds. A failed rewrite uses the typed question.
+    Expansion uses Redis for MeSH and RxNorm before any HTTP call. Per-host circuit breaker: after repeated timeouts, skip that host for a minute and continue with the local registry.
+    specific_qa, objectives, insights, and limitations:
+        One query embedding, reused across the main paper and a companion.
+        Weaviate hybrid search in the content_hash tenant. RETRIEVAL_CANDIDATES stays 40.
+        RETRIEVAL_MAX_HOPS is 1 on this API. The hop planner in multi_hop.py is unchanged and still regex (table or figure label, subgroup word, methods or appendix). A high MedCPT score does not cancel that hop. Those scores are not probabilities. The code default today is 2. One live hop drops a second appendix or table chase. Offline eval can keep 2.
+        Rerank top 8 with MedCPT. Cache the ordered chunk ids under the rerank key in section 3.4.
+        Companion pin and opening-page pin stay.
+    Whole-paper tools page through the tenant, or read chunks.jsonl from GCS, in groups. They do not pin the full paper in RAM. The map-reduce in hierarchical_summarize_documents stays the long-paper path, with a hard token budget per group.
+    Gemini answer, temperature 0, timeout 60 seconds inside the 120 second request budget.
+    ground_answer and stats_audit stay synchronous. The quote-check model runs only under the existing risk rule.
+    Write chat_turns to Cloud SQL before the response returns. Redis session append is cache. A Cloud SQL failure returns the answer and records a log, only during a short migration window. After cutover, a Cloud SQL failure fails the write path that must be durable (feedback, library), and the answer can still return if the turn insert is retried on a queue. Prefer failing feedback over dropping it silently.
+    schedule_judge publishes to eval-jobs instead of starting a daemon thread. EVAL_LIVE_JUDGE=false still means no judge.
+
+Per-request budget, design targets, enforced with timeouts:
+
+    rewrite            20 s
+    expansion HTTP     3 s per host, 8 s total
+    embed query        5 s
+    Weaviate           5 s
+    rerank             15 s on CPU
+    Gemini answer      60 s
+    quote check        20 s, and only on the risk path
+    whole request      120 s
+
+These are design ceilings, not measurements from the VM. A whole-paper summary of a 200-page PDF map-reduces through Gemini and can exceed 120 seconds. That route returns 504 or moves to the job queue. Raising the request timeout to match the summary reintroduces the blocking call this split removes. Matrix and batch title generation count inside the same wall clock. POST /matrix and POST /batch_generate_details fan out per paper with a cap of 3 in flight per request. They do not start Docling. A paper that is not searchable is reported as not ready, which the matrix code already does for papers that failed to load.
 
 
-Phase 3: Embedding & Vector DB Indexing
+7. Tenancy, idempotency, backpressure
 
-Worker saves raw chunks as JSON back to S3 (failsafe checkpoint)
-Worker sends chunks to Google GenAI API (text-embedding-004) for embedding
+Authorization is Identity Platform, then the user_documents row, then the Weaviate tenant. A caller who passes another user's id in a query string gets nothing, because the token's subject is the only user_id the API trusts.
 
-On HTTP 429 (rate limit) → Exponential Backoff + Jitter (2s → 4s → 8s… up to 60s)
+Idempotency key for ingest is (content_hash, pipeline_version). Pub/Sub is at-least-once. The lock plus the documents row make a redelivery a no-op once Stage A has committed.
 
+Backpressure, in order:
 
-Worker bulk-inserts text + metadata + vectors into Weaviate Cloud via batch.dynamic()
+    Stop stage B.
+    Reject new uploads over the per-user and per-tenant rate limit with 429 and a retry-after.
+    Stop scaling ingest workers past the Vertex embed budget. Extra workers past that point only multiply 429s.
+    Chat sheds in this order: live lookups, second hop, quote-check model. Hybrid search and the deterministic number check stay.
 
-Collection named after the SHA-256 hash
-
-
-Worker updates PostgreSQL → Document status: READY
-Worker updates Redis → job_<id>: "COMPLETED"
-UI notifies user: "Your document is ready to chat!"
+/health on the chat service checks Weaviate and Cloud SQL with a short timeout. The current handler returns {"status": "ok"} without those checks. An autoscaler must not send traffic to a pod that cannot search. Ingest workers are healthy when they can pull, not when HTTP /health is open.
 
 
-Phase 4: Chat & Real-Time Retrieval
+8. Telemetry
 
-User sends query → ALB → ECS Web Server (with User ID, Document Hash, Query)
-Web Server fetches chat history from Redis or PostgreSQL
-Semantic Router normalizes and matches query to the correct tool (e.g., limitations_extractor)
-If chat history exists → pass to Meta Llama 4 (via AWS Bedrock) to rewrite query into a standalone vector query
-Web Server converts rewritten query to a vector via Google API
-Weaviate runs Hybrid Search:
+Propagate trace_id from the load balancer through the API, the Pub/Sub attributes, the worker, Vertex request labels, and the Cloud SQL row.
 
-BM25 keyword search + Dense vector cosine similarity (concurrent)
-Results combined via Reciprocal Rank Fusion (RRF) → top k=20 chunks returned
+Cloud Monitoring alerts:
 
+    Pub/Sub oldest unacked message age on pdf-ingest. Scale the worker pool on this, up to the max. Page when age exceeds the SLO after the pool is at max.
+    Dead-letter topic depth greater than 0.
+    Chat API p95 latency, and p95 of rewrite, retrieval, rerank, and Gemini as separate spans.
+    Vertex 429 rate for embed, vision, and chat.
+    External host timeout rate (RxNorm, NCBI, Crossref, ClinicalTrials.gov, OpenAlex).
+    Redis hit ratio on cache:mesh, cache:rxnorm, cache:embed:query, cache:rerank.
+    Ingest worker memory. Docling on a dense 200-page PDF is the OOM case. Raise the worker memory before raising replica count.
+    Cloud SQL CPU and connection count. Cap the API pool.
+    Tokens and USD per trace, using the existing VERTEX_*_USD_PER_MILLION rates.
 
-Top 20 chunks formatted into strict system prompt → sent to Meta Llama 4
-Llama 4 generates grounded response citing chunk IDs (e.g., [CHUNK_4])
-Web Server uses Regex to replace chunk IDs with page numbers (e.g., [p. 12])
-Final JSON response returned to UI via ALB
-Chat history saved to PostgreSQL asynchronously
-
-
-Phase 5: Monitoring & Troubleshooting
-
-Centralized Logging → All ECS container logs streamed to Amazon CloudWatch (JSON format for easy filtering)
-Distributed Tracing → AWS X-Ray assigns a Trace ID per request, carried across ALB → Web Server → SQS → Worker → APIs; visible as a waterfall graph
-Dead-Letter Queue (DLQ) → If a PDF fails processing 3 times, it's moved to the DLQ; CloudWatch Alarm fires a Slack/email alert when DLQ has messages
-CloudWatch Alarms & Dashboards monitor:
-
-SQS queue depth → triggers Auto Scaling of workers
-ECS memory utilization → signals need for larger Fargate containers
-HTTP 429 rate → signals need for quota increase or longer backoff
+show_traces.py and show_ingests.py keep working if they read Cloud SQL. The files under data/traces are no longer the source once the API is horizontally scaled.
 
 
+9. Rollout
+
+Each step is deployable on its own. Do not start step 4 while step 1 still parses inside the chat request.
+
+    1. Job boundary on the current VM.
+       /scorecard writes the PDF, inserts the job row, and returns 202.
+       One worker process consumes the queue.
+       Status values searchable and scorecard_ready are visible to Streamlit.
+       Redis Streams is acceptable on this single VM if Pub/Sub is not wired yet. Move to Pub/Sub in step 2. Do not leave a durable job queue in a cache that can evict keys.
+
+    2. Durable bytes and rows.
+       GCS for PDFs, chunks, highlights.
+       Cloud SQL as the only trace, library, and job store.
+       Memorystore replaces the local state_store.
+       Chat and ingest containers stop mounting rag-uploads, rag-traces, and rag-state.
+       Secret Manager holds the URLs.
+
+    3. Split the processes.
+       Chat Cloud Run service without Docling on the request path.
+       Ingest Cloud Run worker pool, concurrency 1, pull from Pub/Sub, dead-letter topic.
+       Shared Vertex and per-host rate limits in Redis.
+       RETRIEVAL_MAX_HOPS=1 on the API.
+       Circuit breakers around the external biomedical hosts.
+
+    4. Data plane, from measurements.
+       Weaviate multi-tenancy keyed by content_hash, if collection-per-PDF memory shows up.
+       Weaviate replication and a Cloud SQL read replica, if p95 or node loss shows up.
+       A separate eval worker pool, if eval-jobs delays ingest.
+       Replace Streamlit when concurrent UI sessions, not model latency, dominate.
+
+Auth in step 2 is required before any public load balancer. The typed sidebar id is safe only on a private VM.
+
+Tradeoff of this order: each step can ship alone, and step 4 is blocked until chat no longer parses. The slow part is living with the VM until GCS and Cloud SQL are the record. Splitting the process first, while rag-uploads and rag-traces are local volumes, loses PDFs and traces on the replica that does not have the disk.
 
 
-Troubleshooting Playbook
+10. Constraints and tradeoffs
 
-Stuck at "Processing..." → Check SQS queue depth → Check DLQ → Search Trace ID in CloudWatch → Look for MemoryError → Increase ECS worker RAM → Replay from DLQ
-HTTP 500 on chat → Check ALB logs → Check Web Server CloudWatch logs → Look for Weaviate timeout → Scale up Weaviate nodes
-Hallucinated/missing citations → Enable debug logging → Inspect raw Llama 4 output → Update Regex pattern to match new output format
-Frequent embedding errors → Increase retries to 10 → Implement full Exponential Backoff → Request Google quota increase for text-embedding-004
+The choices above are the design. This section is the list of limits that bound them.
+
+Constraints:
+
+    Audience and data. The product is a reading aid for published papers. It is not a medical device and it does not give clinical advice. Content-hash dedup assumes the PDF may be shared across users who upload the same bytes. Private or patient documents need a different isolation key than SHA-256.
+    Scale this is built for. About 100 to 1,000 concurrent chat users, and bursts of large PDFs. It is not a million-user design, and it does not index 1,000 two-hundred-page PDFs at once. The queue absorbs the burst. Time to searchable grows with Vertex embed quota and with Docling CPU, and under a full burst it is minutes to hours, not the 202 round trip.
+    Quota is the ceiling. Worker count stops at the embed and vision budget. More workers past that point increase 429s. Cloud NAT puts every external biomedical call behind one public IP, so NCBI and RxNorm quotas are shared.
+    Region. Embeddings are us-central1. Cloud SQL, Memorystore, Weaviate, and Cloud Run sit in that region. Gemini chat and vision default to the global endpoint. A later requirement that prompt text stay in one region means pinning those locations too, and accepting the model list that region offers.
+    Process limits. Ingest instances cap at 32 GiB and have no GPU on Cloud Run. A denser paper moves to GKE. Chat instances keep MedCPT resident, so they do not scale to zero. Chat concurrency per instance stays about 10 to 20 because the cross-encoder is CPU-bound.
+    Time limits. Chat requests die at 120 seconds. Rewrite, expansion, Weaviate, rerank, Gemini, and the quote check have the smaller ceilings in section 6. Live retrieval takes at most one extra hop. Pub/Sub push acks die at 10 minutes, so ingest pulls and extends the ack instead.
+    Delivery. Pub/Sub is at-least-once. Five failed attempts go to the dead-letter topic. The job is idempotent on (content_hash, pipeline_version). A retry can repeat Stage A. It must not create a second corpus.
+    Client pin. weaviate-client stays at 4.18 or newer and below 4.25 while the server is 1.27. Multi-tenancy, if it needs a newer server, ships with a client upgrade in the same change.
+    Auth. Identity Platform is the user. The query-string user id is ignored once the load balancer is public. Weaviate is reached only from the VPC, with a key.
+    Health. The chat autoscaler uses a check that reaches Weaviate and Cloud SQL. The current GET /health, which returns ok without those checks, is not that check.
+    Durable record. After step 2, Cloud SQL and Cloud Storage are the record. JSON files on a VM disk are not. show_traces.py and show_ingests.py have to read Cloud SQL to see every replica's work.
+
+Tradeoffs, collected:
+
+    Time to first chat versus figure and scorecard completeness. Status searchable arrives before stage B. Users can chat while the scorecard, appraisal, live DOI and NCT lookups, and figure chunks are still queued. Figure questions until scorecard_ready miss those elements.
+    Shared corpus versus per-user copies. One embed per distinct file. Users who upload the same trial share chunks. A delete from the library removes the membership row, not the corpus. Per-user copies would isolate private files and multiply storage and embed cost by the number of uploaders.
+    Warm MedCPT versus a small chat pod. Keeping the cross-encoder in the API avoids a hop and a cold start. Every chat replica pays the RAM, and at least one instance stays up. A rerank service reverses that: small API pods, one more failure point, one more timeout in the 120 second budget.
+    Exact cache versus semantic answer cache. Hits require the same rewritten question, tool, content hash, and pipeline version. The hit rate is lower. Cited answers are not reused for a nearby question.
+    One live hop versus the current default of two. Latency and Weaviate load drop. A second table, figure, or appendix chase waits for offline eval, where RETRIEVAL_MAX_HOPS can stay 2.
+    Queue versus a synchronous scorecard. The UI gets a job id instead of a 600 second POST /scorecard. The page must poll. A user who leaves and comes back reads status from Postgres, not from a Streamlit session.
+    JSON-on-disk as source versus Postgres as source. Today's API still answers if Postgres is down, because the JSON file is the record. After cutover, a Cloud SQL outage blocks library and job updates. Chat can still answer from Weaviate if the turn insert is retried. Feedback is not discarded to keep that availability.
+    One worker pool versus an eval fleet. Ragas shares the ingest pool at low concurrency. A large offline run can delay stage B. A third pool is added when that delay shows up in queue age, not in the first deploy.
+    VM versus this platform. The current single container is cheaper and simpler while one disk can hold the PDFs and the traces. This design pays for several always-on services in exchange for a second API instance that does not lose files.
+
+
+11. What this design refuses to do
+
+    Partition vectors by user_id. That copies every shared trial once per user.
+    Treat a high MedCPT score as a reason to skip the table or figure hop.
+    Cache final answers by semantic similarity.
+    Autoscale ingest workers without a global embed and vision budget.
+    Run Ragas, live evidence, or Docling in the chat process.
+    Add a third microservice before the 202 response and the two statuses exist.
+
+
+12. Diagram
+
+    Browser
+      |
+      |  HTTPS
+      v
+    External Application Load Balancer
+      Cloud Armor                         Identity Platform
+      |
+      +---------------------------+---------------------------+
+      |                                                       |
+      v                                                       v
+    Cloud Run                                               Cloud Run
+    Streamlit, thin client                                  Chat and retrieval API
+    (later: static UI)                                      MedCPT in-process
+      |                                                       |
+      |  HTTP                                                 |  authorize, rewrite, search, answer
+      +------------------------------------------------------>|
+                                                              |
+                      +-------------------+-------------------+-------------------+
+                      |                   |                   |                   |
+                      v                   v                   v                   v
+                Memorystore         Cloud SQL           Weaviate            Vertex AI
+                Redis               PostgreSQL 16       GKE or Cloud        Gemini chat
+                cache, locks,       jobs, library,      tenant =            Gemini vision
+                rate limits         sessions, traces    content_hash        text-embedding-004
+                      ^                   ^                   ^
+                      |                   |                   |
+                      |         upload: stream PDF, hash, insert job, publish
+                      |                   |
+                      |                   v
+                      |             Pub/Sub  pdf-ingest
+                      |                   |
+                      |                   |  pull, extend ack
+                      |                   v
+                      |         Cloud Run worker pool
+                      |         concurrency 1, 8 vCPU, 16-32 GiB
+                      |         Stage A  Docling, chunk, embed     -> status searchable
+                      |         Stage B  figures, scorecard,       -> status scorecard_ready
+                      |                  appraisal, live evidence
+                      |                   |
+                      |                   +---- reads/writes ----> Cloud Storage
+                      |                   |                         raw PDF by sha256
+                      |                   |                         chunks.jsonl, highlights
+                      |                   |
+                      |                   +---- 5 failures -------> Pub/Sub dead-letter
+                      |
+                      +---- token buckets for Vertex and for RxNorm, NCBI,
+                            Crossref, ClinicalTrials.gov, OpenAlex
+
+    Eval path, off the answer:
+
+      Chat API  --publish-->  Pub/Sub eval-jobs  -->  same workers, low concurrency
+      Ragas and eval/run_offline.py
+
+    A chat request crosses, in order:
+
+      Load balancer -> Chat API -> Redis (session, caches)
+                    -> Cloud SQL (allow-list, then the turn row)
+                    -> Vertex (rewrite, query embedding, answer)
+                    -> Weaviate (hybrid, one tenant)
+                    -> MedCPT (local to the API instance)
+                    -> guardrails and stats_audit (local)
+
+    An upload crosses, in order:
+
+      Load balancer -> Chat API -> Cloud Storage -> Cloud SQL -> Pub/Sub -> 202
+      Worker -> Cloud Storage -> Docling -> Vertex embeddings -> Weaviate
+             -> Cloud SQL status searchable -> optional stage B -> scorecard_ready

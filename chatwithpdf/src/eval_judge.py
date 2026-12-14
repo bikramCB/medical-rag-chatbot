@@ -2,8 +2,8 @@
 
 Faithfulness, answer relevancy, and reference-free context precision run on
 a live failure. Context recall and reference context precision run only when
-the trace carries a written reference answer. Ranking scores run only when
-the answer came from retrieval.
+the trace carries a written reference answer. Precision@K and Recall@K are
+page-level scores from reference_pages and are written next to context_relevance.
 
 Ragas is imported inside the scoring call. The chat server still starts when
 the package is not installed; the trace is marked skipped.
@@ -12,7 +12,7 @@ import contextvars
 import math
 import re
 
-from observability import load_trace, metric_names, update_trace
+from observability import load_trace, metric_names, page_retrieval_at_k, update_trace
 
 _billing_trace = contextvars.ContextVar("billing_trace", default="")
 
@@ -23,7 +23,8 @@ def score_trace(trace_id: str, reason: str, reference: str = "") -> dict:
     if reference and reference != (record.get("reference_answer") or ""):
         record = update_trace(trace_id, reference_answer=reference)
     names = metric_names(bool(record.get("used_retrieval")), bool(reference), reason)
-    update_trace(trace_id, judge={"status": "running", "reason": reason, "scores": {}, "error": ""})
+    labeled = _labeled_rank_scores(record)
+    update_trace(trace_id, judge={"status": "running", "reason": reason, "scores": dict(labeled), "error": ""})
     billing = _billing_trace.set(trace_id)
     try:
         scores = _score_record(record, names, reference, reason)
@@ -31,13 +32,13 @@ def score_trace(trace_id: str, reason: str, reference: str = "") -> dict:
         payload = {
             "status": "skipped",
             "reason": reason,
-            "scores": {},
+            "scores": dict(labeled),
             "error": "Install Ragas with: pip install -r requirements-eval.txt",
         }
         update_trace(trace_id, judge=payload)
         return payload
     except Exception as exc:
-        payload = {"status": "error", "reason": reason, "scores": {}, "error": str(exc)[:2000]}
+        payload = {"status": "error", "reason": reason, "scores": dict(labeled), "error": str(exc)[:2000]}
         update_trace(trace_id, judge=payload)
         return payload
     finally:
@@ -45,10 +46,22 @@ def score_trace(trace_id: str, reason: str, reference: str = "") -> dict:
     latest = load_trace(trace_id).get("judge") or {}
     merged = dict(latest.get("scores") or {})
     merged.update({name: value for name, value in scores.items() if value is not None})
+    merged.update(labeled)
     kept_reason = latest.get("reason") if latest.get("reason") in {"thumbs_down", "missing_number", "offline"} else reason
     payload = {"status": "done", "reason": kept_reason, "scores": merged, "error": ""}
     update_trace(trace_id, judge=payload)
     return payload
+
+
+def _labeled_rank_scores(record: dict) -> dict:
+    """Precision@K and Recall@K sit beside context_relevance when pages are labeled."""
+    ranked = page_retrieval_at_k(record.get("retrieved") or [], record.get("reference_pages") or [])
+    if ranked.get("precision_at_k") is None:
+        return {}
+    return {
+        "precision_at_k": ranked["precision_at_k"],
+        "recall_at_k": ranked["recall_at_k"],
+    }
 
 
 def _score_record(record: dict, names: list[str], reference: str, reason: str) -> dict:

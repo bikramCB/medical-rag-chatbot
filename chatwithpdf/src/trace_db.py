@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS chat_turns (
     faithfulness double precision,
     answer_relevancy double precision,
     context_relevance double precision,
+    precision_at_k double precision,
+    recall_at_k double precision,
     top_rerank_score double precision,
     chunk_preview jsonb,
     updated_at timestamptz DEFAULT now()
@@ -41,13 +43,13 @@ INSERT INTO chat_turns (
     trace_id, session_id, user_id, session_day, doc_id, pdf_url, query, route, wall_ms, spans,
     prompt_tokens, completion_tokens, cost_usd, cost_model,
     input_usd_per_million, output_usd_per_million, vote,
-    faithfulness, answer_relevancy, context_relevance,
+    faithfulness, answer_relevancy, context_relevance, precision_at_k, recall_at_k,
     top_rerank_score, chunk_preview, updated_at
 ) VALUES (
     %(trace_id)s, %(session_id)s, %(user_id)s, %(session_day)s, %(doc_id)s, %(pdf_url)s, %(query)s, %(route)s, %(wall_ms)s, %(spans)s,
     %(prompt_tokens)s, %(completion_tokens)s, %(cost_usd)s, %(cost_model)s,
     %(input_usd_per_million)s, %(output_usd_per_million)s, %(vote)s,
-    %(faithfulness)s, %(answer_relevancy)s, %(context_relevance)s,
+    %(faithfulness)s, %(answer_relevancy)s, %(context_relevance)s, %(precision_at_k)s, %(recall_at_k)s,
     %(top_rerank_score)s, %(chunk_preview)s, now()
 )
 ON CONFLICT (trace_id) DO UPDATE SET
@@ -70,6 +72,8 @@ ON CONFLICT (trace_id) DO UPDATE SET
     faithfulness = COALESCE(EXCLUDED.faithfulness, chat_turns.faithfulness),
     answer_relevancy = COALESCE(EXCLUDED.answer_relevancy, chat_turns.answer_relevancy),
     context_relevance = COALESCE(EXCLUDED.context_relevance, chat_turns.context_relevance),
+    precision_at_k = COALESCE(EXCLUDED.precision_at_k, chat_turns.precision_at_k),
+    recall_at_k = COALESCE(EXCLUDED.recall_at_k, chat_turns.recall_at_k),
     top_rerank_score = COALESCE(EXCLUDED.top_rerank_score, chat_turns.top_rerank_score),
     chunk_preview = COALESCE(EXCLUDED.chunk_preview, chat_turns.chunk_preview),
     updated_at = now()
@@ -224,8 +228,15 @@ def upsert_turn(payload: dict) -> None:
         print("WARNING: psycopg is not installed, so this trace stayed in the JSON file.")
         return
     scores = (payload.get("judge") or {}).get("scores") or {}
+    ranked = payload.get("retrieval_at_k") or {}
     feedback = payload.get("feedback") or {}
     quality = payload.get("retrieval_quality") or {}
+    precision = ranked.get("precision_at_k")
+    recall = ranked.get("recall_at_k")
+    if precision is None:
+        precision = scores.get("precision_at_k")
+    if recall is None:
+        recall = scores.get("recall_at_k")
     row = {
         "trace_id": payload.get("trace_id"),
         "session_id": payload.get("session_id") or None,
@@ -247,6 +258,8 @@ def upsert_turn(payload: dict) -> None:
         "faithfulness": scores.get("faithfulness"),
         "answer_relevancy": scores.get("answer_relevancy"),
         "context_relevance": scores.get("context_relevance"),
+        "precision_at_k": precision,
+        "recall_at_k": recall,
         "top_rerank_score": payload.get("top_rerank_score"),
         "chunk_preview": Json(quality.get("previews") or []),
     }
@@ -257,6 +270,8 @@ def upsert_turn(payload: dict) -> None:
             conn.execute("ALTER TABLE chat_turns ADD COLUMN IF NOT EXISTS user_id text")
             conn.execute("ALTER TABLE chat_turns ADD COLUMN IF NOT EXISTS session_day text")
             conn.execute("ALTER TABLE chat_turns ADD COLUMN IF NOT EXISTS doc_id text")
+            conn.execute("ALTER TABLE chat_turns ADD COLUMN IF NOT EXISTS precision_at_k double precision")
+            conn.execute("ALTER TABLE chat_turns ADD COLUMN IF NOT EXISTS recall_at_k double precision")
             conn.execute("CREATE INDEX IF NOT EXISTS chat_turns_user_id ON chat_turns (user_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS chat_turns_doc_id ON chat_turns (doc_id)")
             _READY = True
