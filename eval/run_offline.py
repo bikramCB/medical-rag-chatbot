@@ -7,6 +7,7 @@ From the repository root, with the API dependencies and Ragas installed:
 
 A row runs only when both pdf_url and question are filled in.
 reference_answer turns on context recall and context precision.
+reference_pages turns on Precision@K and Recall@K next to context_relevance.
 The default file is eval/golden.jsonl.
 """
 import argparse
@@ -65,10 +66,13 @@ def run(path: Path) -> int:
             trace_id = result.get("trace_id") or ""
             if not trace_id:
                 raise RuntimeError("chat() did not return a trace_id")
+            fields = {"golden_id": row.get("id") or ""}
             if row["reference_answer"]:
-                update_trace(trace_id, reference_answer=row["reference_answer"], golden_id=row.get("id") or "")
-            else:
-                update_trace(trace_id, golden_id=row.get("id") or "")
+                fields["reference_answer"] = row["reference_answer"]
+            pages = row.get("reference_pages") or []
+            if pages:
+                fields["reference_pages"] = pages
+            update_trace(trace_id, **fields)
             scored = score_trace(trace_id, "offline", reference=row["reference_answer"])
             print(f"{label}: {scored.get('status')} {scored.get('scores') or scored.get('error')}")
             if scored.get("status") == "error":

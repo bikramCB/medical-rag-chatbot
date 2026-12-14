@@ -126,6 +126,11 @@ class TraceSession:
         self.quote_checks = []
         self.answer = ""
         self.error = ""
+        self.reference_pages = []
+        self.graph = []
+        self.graph_runtime = ""
+        self.langsmith = "off"
+        self.langsmith_project = ""
 
     def add_stage(self, name: str, elapsed_ms: float):
         self.stages[name] = round(self.stages.get(name, 0.0) + elapsed_ms, 1)
@@ -164,6 +169,12 @@ class TraceSession:
             "quote_checks": self.quote_checks,
             "answer": self.answer,
             "error": self.error,
+            "reference_pages": list(self.reference_pages or []),
+            "retrieval_at_k": page_retrieval_at_k(self.retrieved, self.reference_pages),
+            "graph": list(self.graph),
+            "graph_runtime": self.graph_runtime,
+            "langsmith": self.langsmith,
+            "langsmith_project": self.langsmith_project,
             "feedback": None,
             "judge": None,
         }
@@ -192,6 +203,17 @@ def stage(name: str):
         session = _current.get()
         if session is not None and name:
             session.add_stage(name, (time.perf_counter() - start) * 1000)
+
+
+def record_graph_node(name: str, detail: str = "", elapsed_ms: float | None = None):
+    session = _current.get()
+    if session is None or not name:
+        return
+    session.graph.append({
+        "node": name,
+        "detail": (detail or "")[:300],
+        "latency_ms": round(elapsed_ms, 1) if isinstance(elapsed_ms, (int, float)) else None,
+    })
 
 
 def note(kind: str, detail: str = ""):
@@ -297,6 +319,78 @@ def snapshot_chunks(documents) -> tuple[list[dict], int]:
             "text": text[:_MAX_CHARS],
         })
     return rows, max(0, len(docs) - _MAX_CHUNKS)
+
+
+def retrieval_k() -> int:
+    """Cutoff for Precision@K and Recall@K. Retrieval keeps this many chunks after rerank."""
+    raw = (os.getenv("RETRIEVAL_AT_K") or "8").strip()
+    try:
+        k = int(raw)
+    except ValueError:
+        return 8
+    return k if k > 0 else 8
+
+
+def _page_numbers(pages) -> list[int]:
+    numbers = []
+    for page in pages or []:
+        try:
+            numbers.append(int(page))
+        except (TypeError, ValueError):
+            continue
+    return numbers
+
+
+def page_retrieval_at_k(rows, reference_pages, k: int | None = None) -> dict:
+    """Page-level Precision@K and Recall@K.
+
+    A kept chunk is relevant when its page is in reference_pages. The golden
+    file labels pages, not chunk ids, so this is the labeled retrieval score.
+    Precision@K divides by K. Slots with no chunk count as not relevant.
+    Recall@K is the fraction of labeled pages that appear in the top K.
+    Both stay empty until a golden row supplies reference_pages.
+    """
+    cutoff = retrieval_k() if k is None else int(k)
+    labeled = []
+    seen = set()
+    for page in _page_numbers(reference_pages):
+        if page not in seen:
+            seen.add(page)
+            labeled.append(page)
+    ordered = sorted(
+        list(rows or []),
+        key=lambda row: row.get("rank") if isinstance(row.get("rank"), int) else 10**9,
+    )
+    top = ordered[:cutoff]
+    if not labeled:
+        return {
+            "k": cutoff,
+            "precision_at_k": None,
+            "recall_at_k": None,
+            "labeled_pages": 0,
+            "hit_pages": 0,
+            "relevant_chunks": 0,
+        }
+    label_set = set(labeled)
+    relevant_chunks = 0
+    hit_pages = set()
+    for row in top:
+        page = row.get("page")
+        try:
+            page = int(page)
+        except (TypeError, ValueError):
+            continue
+        if page in label_set:
+            relevant_chunks += 1
+            hit_pages.add(page)
+    return {
+        "k": cutoff,
+        "precision_at_k": round(relevant_chunks / cutoff, 4),
+        "recall_at_k": round(len(hit_pages) / len(labeled), 4),
+        "labeled_pages": len(labeled),
+        "hit_pages": len(hit_pages),
+        "relevant_chunks": relevant_chunks,
+    }
 
 
 def retrieval_quality(rows, top_score) -> dict:
@@ -656,6 +750,10 @@ def save_trace(session: TraceSession) -> dict:
                     payload["study_id"] = existing["study_id"]
                 if existing.get("reference_answer"):
                     payload["reference_answer"] = existing["reference_answer"]
+                if existing.get("reference_pages") and not payload.get("reference_pages"):
+                    payload["reference_pages"] = existing["reference_pages"]
+                if existing.get("retrieval_at_k") and payload.get("retrieval_at_k", {}).get("precision_at_k") is None:
+                    payload["retrieval_at_k"] = existing["retrieval_at_k"]
                 if existing.get("session_id") and not payload.get("session_id"):
                     payload["session_id"] = existing["session_id"]
                 if existing.get("user_id") and not payload.get("user_id"):
@@ -680,6 +778,10 @@ def update_trace(trace_id: str, **fields) -> dict:
         payload.update(fields)
         if "prompt_tokens" in fields or "completion_tokens" in fields:
             payload.update(price_fields(payload.get("prompt_tokens"), payload.get("completion_tokens")))
+        payload["retrieval_at_k"] = page_retrieval_at_k(
+            payload.get("retrieved") or [],
+            payload.get("reference_pages") or [],
+        )
         _write(path, payload)
         _link_session(payload)
         _mirror_turn(payload)

@@ -77,7 +77,7 @@ Offline scores, after `eval/golden.jsonl` has `pdf_url` and `question` filled in
 python eval/run_offline.py
 ```
 
-A `reference_answer` on a row turns on context recall and context precision. `EVAL_LIVE_JUDGE=false` keeps traces and votes and skips the extra model calls.
+A `reference_answer` on a row turns on context recall and context precision. `reference_pages` turns on Precision@K and Recall@K next to context relevance. K is 8. A chunk counts when its page is in that list. `EVAL_LIVE_JUDGE=false` keeps traces and votes and skips the extra model calls.
 
 ## Scale target
 
@@ -108,7 +108,12 @@ The session id is the caption above the conversation. This prints that conversat
 
 ```bash
 docker exec rag-app python /app/eval/show_traces.py --session 926bb7dfec274f60b7fced7857a3aa11
+docker exec rag-app python /app/eval/show_langsmith.py --session 926bb7dfec274f60b7fced7857a3aa11
 ```
+
+`show_traces.py` prints the answer, the step times, and `precision@8`, `recall@8`, and `context_relevance`. `show_langsmith.py` prints the same scores plus the LangGraph nodes for that question (`refuse`, `route`, `answer`). Both read the JSON file on this VM.
+
+Set `LANGSMITH_API_KEY` and, if you want a name other than `medical-rag`, `LANGSMITH_PROJECT` in the container env. The same run is then copied to LangSmith. The SSH printers do not call LangSmith, and they do not show the key. Without the key, `langsmith=off` and the local file is the only copy.
 
 Replace the id to read another conversation. `--user`, `--pdf`, and `--limit` are the other filters. A rollup without the full answer body:
 

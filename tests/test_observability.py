@@ -309,3 +309,80 @@ def test_golden_loader_skips_blank_pdf(tmp_path):
     rows = module.load_golden(path)
     assert [row["id"] for row in rows] == ["keep"]
     assert rows[0]["reference_answer"] == "0.70"
+
+
+def test_precision_and_recall_use_labeled_pages():
+    rows = [
+        {"rank": 0, "page": 1, "text": "a"},
+        {"rank": 1, "page": 2, "text": "b"},
+        {"rank": 2, "page": 1, "text": "c"},
+        {"rank": 3, "page": 9, "text": "d"},
+    ]
+    scored = observability.page_retrieval_at_k(rows, [1, 4], k=4)
+    assert scored["precision_at_k"] == 0.5
+    assert scored["recall_at_k"] == 0.5
+    assert scored["relevant_chunks"] == 2
+    assert scored["hit_pages"] == 1
+    empty = observability.page_retrieval_at_k(rows, [], k=8)
+    assert empty["precision_at_k"] is None
+    assert empty["recall_at_k"] is None
+
+
+def test_reference_pages_are_stored_on_the_trace(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_DIR", str(tmp_path))
+    session = TraceSession("who enrolled")
+    session.used_retrieval = True
+    session.retrieved = [
+        {"rank": 0, "page": 1, "text": "Enhanced active choice"},
+        {"rank": 1, "page": 3, "text": "methods"},
+    ]
+    save_trace(session)
+    from observability import update_trace
+    saved = update_trace(session.id, reference_pages=[1, 4])
+    assert saved["retrieval_at_k"]["k"] == 8
+    assert saved["retrieval_at_k"]["precision_at_k"] == 0.125
+    assert saved["retrieval_at_k"]["recall_at_k"] == 0.5
+    assert saved["retrieval_at_k"]["hit_pages"] == 1
+
+
+def test_chat_graph_records_a_refusal_without_langgraph(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_DIR", str(tmp_path))
+    monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
+    monkeypatch.delenv("LANGCHAIN_API_KEY", raising=False)
+    import rag_graph
+
+    monkeypatch.setattr(rag_graph, "_compile", lambda _bot: None)
+
+    class Bot:
+        pass
+
+    with begin_trace("what is the weather") as trace:
+        payload = rag_graph.run_chat_graph(Bot(), "what is the weather", [], trace)
+        assert payload["input_refused"] is True
+        assert [node["node"] for node in trace.graph] == ["refuse"]
+        assert trace.graph_runtime == "sequential"
+        assert trace.langsmith == "off"
+
+
+def test_langgraph_compiles_the_three_nodes():
+    import rag_graph
+    if rag_graph.graph_runtime() != "langgraph":
+        return
+
+    class Bot:
+        all_documents = [object()]
+        evidence_card = None
+        _TASKS = {}
+
+        def _direct_route(self, query):
+            return "out_of_scope"
+
+    compiled = rag_graph._compile(Bot())
+    assert compiled is not None
+    with begin_trace("summarize the methods") as trace:
+        result = compiled.invoke(
+            {"query": "summarize the methods", "history": [], "stopped": False, "chosen_tool": "", "payload": {}},
+        )
+    assert result["stopped"] is True
+    assert result["payload"]["input_refused"] is True
+    assert [node["node"] for node in trace.graph] == ["refuse", "route"]
