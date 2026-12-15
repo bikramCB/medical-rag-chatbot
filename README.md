@@ -113,7 +113,17 @@ docker exec rag-app python /app/eval/show_langsmith.py --session 926bb7dfec274f6
 
 `show_traces.py` prints the answer, the step times, and `precision@8`, `recall@8`, and `context_relevance`. `show_langsmith.py` prints the same scores plus the LangGraph nodes for that question (`refuse`, `route`, `answer`). Both read the JSON file on this VM.
 
-Set `LANGSMITH_API_KEY` and, if you want a name other than `medical-rag`, `LANGSMITH_PROJECT` in the container env. The same run is then copied to LangSmith. The SSH printers do not call LangSmith, and they do not show the key. Without the key, `langsmith=off` and the local file is the only copy.
+Set `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY` (the Langfuse project id), and `LANGFUSE_BASE_URL` in the container env. Each new answer is copied to Langfuse with the same user id, session id, and day. In the Langfuse UI, open Users and choose that user id, or open Sessions and choose the session id from the chat caption. The SSH printers do not call Langfuse. Without the keys, `langfuse=off` and the local file is the only copy.
+
+A day that already happened is still only in the JSON files until you copy it:
+
+```bash
+docker exec rag-app python /app/eval/show_traces.py --user bikimj03
+docker exec rag-app python /app/eval/export_langfuse.py --user bikimj03
+docker exec rag-app python /app/eval/export_langfuse.py --session SESSION_ID
+```
+
+`precision@8` and `recall@8` stay empty on a live chat until that question has `reference_pages`. Fill them in `eval/golden.jsonl` and run `python eval/run_offline.py`.
 
 Replace the id to read another conversation. `--user`, `--pdf`, and `--limit` are the other filters. A rollup without the full answer body:
 

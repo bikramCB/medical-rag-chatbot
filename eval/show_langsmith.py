@@ -1,7 +1,7 @@
 """Print the LangGraph nodes stored on each chat trace.
 
 Same filters as show_traces.py. This reads the JSON file on the VM. It does
-not call LangSmith and it does not print an API key.
+not call Langfuse and it does not print an API key.
 
     python eval/show_langsmith.py --session SESSION_ID
 
@@ -9,8 +9,8 @@ On rag-app:
 
     docker exec rag-app python /app/eval/show_langsmith.py --limit 20
 
-langsmith=on means that run was also sent to the LangSmith project named on
-the line. langsmith=off means only this file has the run.
+langfuse=on means that run was also sent to Langfuse. langfuse=off means
+only this file has the run.
 """
 import argparse
 import sys
@@ -56,11 +56,7 @@ def render(records: list[dict]) -> str:
     for index, record in enumerate(records, start=1):
         judge = record.get("judge") if isinstance(record.get("judge"), dict) else {}
         scores = judge.get("scores") if isinstance(judge.get("scores"), dict) else {}
-        project = record.get("langsmith_project") or ""
-        langsmith = record.get("langsmith") or "off"
-        exported = f"langsmith={langsmith}"
-        if langsmith == "on" and project:
-            exported = f"{exported} project={project}"
+        exported = f"langfuse={record.get('langfuse') or 'off'}"
         lines = [
             f"--- {index}. {record.get('query') or ''}",
             "",

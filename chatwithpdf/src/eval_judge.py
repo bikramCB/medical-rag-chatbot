@@ -36,10 +36,12 @@ def score_trace(trace_id: str, reason: str, reference: str = "") -> dict:
             "error": "Install Ragas with: pip install -r requirements-eval.txt",
         }
         update_trace(trace_id, judge=payload)
+        _push_langfuse_scores(trace_id, payload["scores"])
         return payload
     except Exception as exc:
         payload = {"status": "error", "reason": reason, "scores": dict(labeled), "error": str(exc)[:2000]}
         update_trace(trace_id, judge=payload)
+        _push_langfuse_scores(trace_id, payload["scores"])
         return payload
     finally:
         _billing_trace.reset(billing)
@@ -50,7 +52,16 @@ def score_trace(trace_id: str, reason: str, reference: str = "") -> dict:
     kept_reason = latest.get("reason") if latest.get("reason") in {"thumbs_down", "missing_number", "offline"} else reason
     payload = {"status": "done", "reason": kept_reason, "scores": merged, "error": ""}
     update_trace(trace_id, judge=payload)
+    _push_langfuse_scores(trace_id, merged)
     return payload
+
+
+def _push_langfuse_scores(trace_id: str, scores: dict) -> None:
+    try:
+        from langfuse_export import export_scores
+        export_scores(trace_id, scores)
+    except Exception as exc:
+        print(f"WARNING: Langfuse scores were not sent ({exc}).")
 
 
 def _labeled_rank_scores(record: dict) -> dict:

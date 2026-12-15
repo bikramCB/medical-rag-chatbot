@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -404,7 +405,52 @@ def test_chat_graph_records_a_refusal_without_langgraph(tmp_path, monkeypatch):
         assert payload["input_refused"] is True
         assert [node["node"] for node in trace.graph] == ["refuse"]
         assert trace.graph_runtime == "sequential"
-        assert trace.langsmith == "off"
+        assert trace.langfuse == "off"
+        assert os.environ.get("LANGCHAIN_TRACING_V2") == "false"
+
+
+def test_langfuse_batch_carries_the_rerank_span_and_page_scores(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_DIR", str(tmp_path))
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
+    import langfuse_export
+    sent = []
+    monkeypatch.setattr(langfuse_export, "_send_later", lambda spans, scores: sent.append((spans, scores)))
+
+    session = TraceSession("who enrolled")
+    session.user_id = "bikimj03"
+    session.session_id = "session-1"
+    session.pdf_url = "/app/src/uploads/e012009.full.pdf"
+    session.reference_pages = [1, 4]
+    session.retrieved = [
+        {"rank": 0, "page": 1, "section": "Abstract", "doc_role": "main", "rerank_score": 8.5, "text": "12.6%"},
+        {"rank": 1, "page": 2, "section": "Introduction", "doc_role": "main", "rerank_score": None, "text": "opening"},
+    ]
+    session.span_log.append({
+        "name": "rerank",
+        "latency_ms": 35228.4,
+        "started_at": "2026-12-15T06:00:00+00:00",
+        "output": observability._span_chunks(session.retrieved),
+    })
+    save_trace(session)
+
+    assert session.langfuse == "on"
+    assert sent
+    spans, scores = sent[0]
+    otel_spans = spans["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    root = next(span for span in otel_spans if span["name"] == "medical-rag-chat")
+    assert root["traceId"] == session.id
+    values = {item["key"]: item["value"].get("stringValue") for item in root["attributes"]}
+    assert values["langfuse.user.id"] == "bikimj03"
+    assert values["langfuse.session.id"] == "session-1"
+    assert values["langfuse.trace.metadata.pdf"].endswith("e012009.full.pdf")
+    rerank = next(span for span in otel_spans if span["name"] == "rerank")
+    rerank_values = {item["key"]: item["value"].get("stringValue") for item in rerank["attributes"]}
+    chunks = json.loads(rerank_values["langfuse.observation.output"])
+    assert chunks[0]["page"] == 1
+    assert chunks[0]["section"] == "Abstract"
+    assert chunks[0]["doc_role"] == "main"
+    assert {item["name"] for item in scores} == {"precision_at_k", "recall_at_k"}
 
 
 def test_langgraph_compiles_the_three_nodes():
