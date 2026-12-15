@@ -5,6 +5,7 @@ Langfuse receives the same id, user, session, day, step timings, retrieved
 chunks, vote, and judge scores. Langfuse Cloud accepts this on the
 OpenTelemetry endpoint. No keys means nothing is sent.
 """
+import base64
 import json
 import os
 import threading
@@ -177,7 +178,7 @@ def _span(trace_id, span_id, parent_id, name, start, end, payload, observation_t
     attributes = [
         _string("langfuse.trace.name", "medical-rag-chat"),
         _string("langfuse.observation.type", observation_type),
-        _tags(["medical-rag"]),
+        _tags(_trace_tags(payload)),
     ]
     user_id = payload.get("user_id") or ""
     session_id = payload.get("session_id") or ""
@@ -294,6 +295,15 @@ def _string(key: str, value) -> dict:
     return {"key": key, "value": {"stringValue": str(value)}}
 
 
+def _trace_tags(payload: dict) -> list:
+    """Day tag is how a user filters one calendar day in the Langfuse trace list."""
+    tags = ["medical-rag"]
+    day = payload.get("session_day") or ""
+    if day:
+        tags.append(f"day:{day}")
+    return tags
+
+
 def _tags(values: list) -> dict:
     return {
         "key": "langfuse.trace.tags",
@@ -329,9 +339,11 @@ def _post_score(score: dict) -> str:
 
 def _post_json(path: str, body: dict, otel: bool) -> str:
     host = (_host() or "https://cloud.langfuse.com").rstrip("/")
+    # Project keys from the Langfuse dialog are a public/secret pair. The API
+    # accepts that pair as Basic auth. The public key is not the project id.
     headers = {
-        "Authorization": f"Bearer {_secret_key()}",
-        "langfuse-project-id": _project_id(),
+        "Authorization": _basic_auth(),
+        "x-langfuse-public-key": _public_key(),
         "Content-Type": "application/json",
     }
     if otel:
@@ -361,8 +373,17 @@ def _secret_key() -> str:
     return (os.getenv("LANGFUSE_SECRET_KEY") or "").strip()
 
 
+def _public_key() -> str:
+    return (os.getenv("LANGFUSE_PUBLIC_KEY") or "").strip()
+
+
 def _project_id() -> str:
-    return (os.getenv("LANGFUSE_PUBLIC_KEY") or os.getenv("LANGFUSE_PROJECT_ID") or "").strip()
+    return _public_key()
+
+
+def _basic_auth() -> str:
+    token = base64.b64encode(f"{_public_key()}:{_secret_key()}".encode("utf-8")).decode("ascii")
+    return f"Basic {token}"
 
 
 def _host() -> str:

@@ -113,7 +113,7 @@ docker exec rag-app python /app/eval/show_langsmith.py --session 926bb7dfec274f6
 
 `show_traces.py` prints the answer, the step times, and `precision@8`, `recall@8`, and `context_relevance`. `show_langsmith.py` prints the same scores plus the LangGraph nodes for that question (`refuse`, `route`, `answer`). Both read the JSON file on this VM.
 
-Set `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY` (the Langfuse project id), and `LANGFUSE_BASE_URL` in the container env. Each new answer is copied to Langfuse with the same user id, session id, and day. In the Langfuse UI, open Users and choose that user id, or open Sessions and choose the session id from the chat caption. The SSH printers do not call Langfuse. Without the keys, `langfuse=off` and the local file is the only copy.
+Set `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_BASE_URL` in `/home/bikimj03/medical-rag-chatbot/src/.env` on the VM. Those are the three lines from the Langfuse API key dialog. Each new answer is copied to Langfuse with the same user id, session id, and day. In the Langfuse UI, open Users and choose that user id, or open Sessions and choose the session id from the chat caption. Filter traces with the `day:` tag to see one calendar day. The SSH printers do not call Langfuse. Without the keys, `langfuse=off` and the local file is the only copy.
 
 A day that already happened is still only in the JSON files until you copy it:
 

@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import json
 import os
@@ -451,6 +452,60 @@ def test_langfuse_batch_carries_the_rerank_span_and_page_scores(tmp_path, monkey
     assert chunks[0]["section"] == "Abstract"
     assert chunks[0]["doc_role"] == "main"
     assert {item["name"] for item in scores} == {"precision_at_k", "recall_at_k"}
+    tags = next(item for item in root["attributes"] if item["key"] == "langfuse.trace.tags")
+    tag_values = [item["stringValue"] for item in tags["value"]["arrayValue"]["values"]]
+    assert "medical-rag" in tag_values
+
+
+def test_langfuse_signs_in_with_the_public_and_secret_pair(monkeypatch):
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "https://cloud.langfuse.com")
+    import langfuse_export
+
+    seen = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b""
+
+    def fake_urlopen(request, timeout=20):
+        seen["url"] = request.full_url
+        seen["headers"] = {key.lower(): value for key, value in request.header_items()}
+        seen["body"] = request.data
+        return Response()
+
+    monkeypatch.setattr(langfuse_export.urllib.request, "urlopen", fake_urlopen)
+    error = langfuse_export.export_saved({
+        "trace_id": "ab" * 16,
+        "user_id": "bikimj03",
+        "session_id": "cd" * 16,
+        "session_day": "2026-12-14",
+        "query": "who is the author of this pdf?",
+        "answer": "A. Gopalan",
+        "wall_ms": 10,
+    }, wait=True)
+
+    assert error == ""
+    assert seen["url"] == "https://cloud.langfuse.com/api/public/otel/v1/traces"
+    assert seen["headers"]["authorization"] == "Basic " + base64.b64encode(b"pk-test:sk-test").decode("ascii")
+    assert seen["headers"]["x-langfuse-public-key"] == "pk-test"
+    assert seen["headers"]["x-langfuse-ingestion-version"] == "4"
+    assert "langfuse-project-id" not in seen["headers"]
+    body = json.loads(seen["body"].decode("utf-8"))
+    root = body["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    values = {item["key"]: item["value"].get("stringValue") for item in root["attributes"]}
+    assert values["langfuse.user.id"] == "bikimj03"
+    assert values["langfuse.session.id"] == "cd" * 16
+    tags = next(item for item in root["attributes"] if item["key"] == "langfuse.trace.tags")
+    tag_values = [item["stringValue"] for item in tags["value"]["arrayValue"]["values"]]
+    assert "day:2026-12-14" in tag_values
 
 
 def test_langgraph_compiles_the_three_nodes():
