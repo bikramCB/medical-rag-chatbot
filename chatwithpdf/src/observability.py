@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 _current = contextvars.ContextVar("chat_trace", default=None)
@@ -129,11 +130,16 @@ class TraceSession:
         self.reference_pages = []
         self.graph = []
         self.graph_runtime = ""
-        self.langsmith = "off"
-        self.langsmith_project = ""
+        self.langfuse = "off"
+        self.span_log = []
 
-    def add_stage(self, name: str, elapsed_ms: float):
+    def add_stage(self, name: str, elapsed_ms: float, started_at=None):
         self.stages[name] = round(self.stages.get(name, 0.0) + elapsed_ms, 1)
+        self.span_log.append({
+            "name": name,
+            "latency_ms": round(elapsed_ms, 1),
+            "started_at": started_at.isoformat() if isinstance(started_at, datetime) else None,
+        })
 
     def to_dict(self) -> dict:
         return {
@@ -173,8 +179,7 @@ class TraceSession:
             "retrieval_at_k": page_retrieval_at_k(self.retrieved, self.reference_pages),
             "graph": list(self.graph),
             "graph_runtime": self.graph_runtime,
-            "langsmith": self.langsmith,
-            "langsmith_project": self.langsmith_project,
+            "langfuse": self.langfuse,
             "feedback": None,
             "judge": None,
         }
@@ -196,13 +201,14 @@ def begin_trace(query: str):
 
 @contextmanager
 def stage(name: str):
+    started_at = datetime.now(timezone.utc)
     start = time.perf_counter()
     try:
         yield
     finally:
         session = _current.get()
         if session is not None and name:
-            session.add_stage(name, (time.perf_counter() - start) * 1000)
+            session.add_stage(name, (time.perf_counter() - start) * 1000, started_at)
 
 
 def record_graph_node(name: str, detail: str = "", elapsed_ms: float | None = None):
@@ -269,6 +275,7 @@ def set_retrieval(candidates: int, kept):
     session.retrieved = rows
     scores = [row["rerank_score"] for row in rows if isinstance(row.get("rerank_score"), (int, float))]
     session.top_rerank_score = max(scores) if scores else None
+    _attach_span_output(session, "rerank", _span_chunks(rows))
 
 
 def record_context(documents):
@@ -319,6 +326,34 @@ def snapshot_chunks(documents) -> tuple[list[dict], int]:
             "text": text[:_MAX_CHARS],
         })
     return rows, max(0, len(docs) - _MAX_CHUNKS)
+
+
+def _span_chunks(rows) -> list[dict]:
+    """Page, section, role, and rerank score for the Langfuse rerank span."""
+    compact = []
+    for row in list(rows or []):
+        compact.append({
+            "rank": row.get("rank"),
+            "page": row.get("page"),
+            "section": row.get("section") or "",
+            "doc_role": row.get("doc_role") or "main",
+            "rerank_score": row.get("rerank_score"),
+            "text": (row.get("text") or "")[:240],
+        })
+    return compact
+
+
+def _attach_span_output(session, name: str, output) -> None:
+    for item in reversed(session.span_log):
+        if item.get("name") == name and "output" not in item:
+            item["output"] = output
+            return
+    session.span_log.append({
+        "name": "retrieved",
+        "latency_ms": 0,
+        "started_at": None,
+        "output": output,
+    })
 
 
 def retrieval_k() -> int:
@@ -736,6 +771,8 @@ def summarize_session(session_id: str) -> dict:
 
 
 def save_trace(session: TraceSession) -> dict:
+    from langfuse_export import export_chat, mark
+    mark(session)
     payload = session.to_dict()
     try:
         with _lock(session.id):
@@ -763,6 +800,7 @@ def save_trace(session: TraceSession) -> dict:
             _write(path, payload)
             _link_session(payload)
             _mirror_turn(payload)
+            export_chat(session, payload)
     except Exception as exc:
         print(f"WARNING: trace {session.id} was not saved ({exc}).")
     return payload
@@ -792,11 +830,17 @@ def save_feedback(trace_id: str, vote: str, comment: str = "") -> dict:
     vote = (vote or "").strip().lower()
     if vote not in {"up", "down"}:
         raise ValueError("vote must be up or down")
-    return update_trace(trace_id, feedback={
+    payload = update_trace(trace_id, feedback={
         "vote": vote,
         "comment": (comment or "")[:500],
         "at": time.time(),
     })
+    try:
+        from langfuse_export import export_score
+        export_score(trace_id, "user_vote", 1 if vote == "up" else 0, comment)
+    except Exception as exc:
+        print(f"WARNING: Langfuse vote was not sent ({exc}).")
+    return payload
 
 
 def load_trace(trace_id: str) -> dict:

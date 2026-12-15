@@ -2,8 +2,8 @@
 
 The graph is refuse, then route, then answer. Those nodes call the same
 helpers the chat path already used. The JSON trace remains what SSH prints.
-When LANGSMITH_API_KEY or LANGCHAIN_API_KEY is set, LangGraph also sends the
-run to LangSmith. The key never goes into the trace file.
+Langfuse receives a copy from observability when LANGFUSE_PUBLIC_KEY and
+LANGFUSE_SECRET_KEY are set. LangSmith tracing stays off.
 """
 import os
 import time
@@ -24,21 +24,6 @@ class ChatState(TypedDict, total=False):
     payload: dict
 
 
-def configure_langsmith() -> tuple[bool, str]:
-    """Turn on LangSmith export. No key means the graph still runs locally."""
-    key = (os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGCHAIN_API_KEY") or "").strip()
-    project = (os.getenv("LANGSMITH_PROJECT") or os.getenv("LANGCHAIN_PROJECT") or "medical-rag").strip()
-    if not key:
-        return False, ""
-    os.environ["LANGCHAIN_TRACING_V2"] = "true"
-    os.environ["LANGCHAIN_API_KEY"] = key
-    os.environ["LANGCHAIN_PROJECT"] = project
-    endpoint = (os.getenv("LANGSMITH_ENDPOINT") or os.getenv("LANGCHAIN_ENDPOINT") or "").strip()
-    if endpoint:
-        os.environ["LANGCHAIN_ENDPOINT"] = endpoint
-    return True, project
-
-
 def graph_runtime() -> str:
     try:
         import langgraph  # noqa: F401
@@ -49,9 +34,7 @@ def graph_runtime() -> str:
 
 def run_chat_graph(bot, query: str, history, trace) -> dict:
     """Answer one question. LangGraph when it is installed, otherwise the same three steps."""
-    enabled, project = configure_langsmith()
-    trace.langsmith = "on" if enabled else "off"
-    trace.langsmith_project = project
+    os.environ["LANGCHAIN_TRACING_V2"] = "false"
     compiled = _compile(bot)
     if compiled is None:
         trace.graph_runtime = "sequential"
