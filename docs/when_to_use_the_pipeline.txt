@@ -1,0 +1,109 @@
+When to use which pipeline
+Situation, task, action, result
+
+Two write-ups describe two systems. docs/pipeline_workflow.txt is the code on the rag-app VM: one Flask process, Docling and MedCPT in that process, JSON traces on a Docker volume, Postgres as a copy. docs/Large_scale_pipeline.txt is the target for about 100 to 1,000 concurrent users. This file says which one to use. The times come from section 5.6 of the pipeline notes, one user on 2026-12-16, four PDFs. They are not a load test.
+
+
+1. Stay on the VM for one reader, a cache hit, or a refusal
+
+Situation
+One person is reading published papers. The app, Postgres, and Weaviate share the VM. The same PDF bytes are already one Weaviate collection. A second open does not embed again.
+
+Task
+Answer a question about the loaded paper, or reopen a paper that is already indexed, without Cloud Run, Pub/Sub, or Cloud Storage.
+
+Action
+Run the pipeline in docs/pipeline_workflow.txt. The first open parses inside the rag-app container. Chat runs in that same container. Traces stay on the rag-traces volume, with a row in rag_obs.
+
+Result
+Nineteen later opens of e012009.full.pdf, the BMJ supplement, and protocol_0_SAP_001.pdf were cache hits. Load was 5 to 15 ms, the scorecard span was 0 to 6 ms, and chat cost, embed cost, and total cost were 0. Two questions on Skin_Anti_ageing.pdf were out of scope ("what is skin anti ageing?", "who is donald trump?"). Each finished in about 1.0 to 1.2 seconds on the route step alone, cost $0, and stored no chunks. Hybrid search on the two retrieval questions was 52 ms and 60 ms. That profile does not need a queue or a second fleet.
+
+
+2. Split ingest off the chat process when a first open shares the CPU with a question
+
+Situation
+The first open runs Docling, chunking, embeddings, and the Weaviate write in the same container that answers chat. On 2026-12-16 those first opens were:
+
+    e012009.full.pdf            parse 19.8 s, chunk 1.3 s, embed 0.8 s, Weaviate write 1.1 s. Cost $0.005943.
+    BMJ supplement              parse  3.1 s, chunk 1.2 s, embed 0.2 s, Weaviate write 1.0 s. Cost $0.001242.
+    protocol_0_SAP_001.pdf      parse 45.3 s, chunk 1.6 s, embed 1.0 s, Weaviate write 1.1 s. Cost $0.003031.
+    Skin_Anti_ageing.pdf        parse 59.2 s, chunk 6.1 s, embed 2.7 s, Weaviate write 1.1 s. Cost $0.024429.
+
+Parse is almost the whole wait. The Weaviate write stays near 1.1 seconds. These four opens were one after another, for one user. They show the wait. They do not show a second user waiting on chat during that parse.
+
+Task
+Let someone chat while a long PDF is parsing, and keep a long Docling run off the HTTP request that serves chat.
+
+Action
+Build step 1 and step 3 in docs/Large_scale_pipeline.txt section 9. POST /scorecard writes the job and returns 202. One worker parses. Chat runs in a process that does not load Docling. Do this when a chat's wall_ms jumps in the same minute a pdf_ingests row is in parse, or when a first open is long enough that other sessions on this VM would feel it. Step 2, GCS and Cloud SQL as the record, has to land before a second replica. A replica that does not have the rag-uploads and rag-traces volumes drops the PDF and the trace.
+
+Result
+Until that overlap shows up, the VM is still the deployment. The measurement that flips it is a chat row and a parse span in the same minute, with the chat slower than the session in section 5.6.
+
+
+3. Give MedCPT its own CPU when rerank passes 15 seconds under real overlap
+
+Situation
+On Skin_Anti_ageing.pdf, session 683f7762a0d04c168870bbaf776e92c6, the two retrieval questions spent most of the request in the cross-encoder.
+
+    "who is the author of thi spdf?"
+        route specific_qa, vote up, wall 44.7 s, 19005 in / 805 out, cost $0.035752.
+        rerank 41.0 s, generate 1.3 s, route 1.1 s, embed 1.0 s, hybrid search 52 ms.
+        context_relevance 1.0, top rerank score 0.88.
+        The answer named Helen Knaggs and Edwin D. Lephart.
+
+    "what are the insights of thi spdf?"
+        route insights, vote up, wall 29.2 s, 5031 in / 589 out, cost $0.012847.
+        rerank 19.3 s, generate 2.1 s, expand 1.8 s, rewrite 1.0 s, embed 0.9 s, hybrid search 60 ms.
+        context_relevance 1.0, top rerank score 12.51.
+
+The scale target caps rerank at 15 seconds. Both questions passed that cap, with one user and no parse running in the trace. Embed, Weaviate, and generate were inside their caps (5 s, 5 s, and 60 s).
+
+Task
+Hold rerank near that 15 second cap once a second chat, or a parse, shares the CPU. Keep MedCPT loaded. Do not add a separate rerank service as the first split.
+
+Action
+Use the chat Cloud Run service in the scale target: 4 to 8 vCPU, 8 to 16 GiB, MedCPT in the process, concurrency about 10 to 20, no Docling. A separate rerank service waits until that pod passes 16 GiB or needs a GPU. One slow question is a reason to split chat from ingest. It is not a reason to autoscale toward 1,000 users. Nothing in this day measured concurrent sessions.
+
+Result
+Both answers were voted up and the judge scored context relevance 1.0. The answers do not require the new platform. The 19 to 41 second rerank does, once another request needs that CPU at the same time. Until then, this latency is the cost of one shared container, and it is already visible in chat_turns.wall_ms and in the trace steps.
+
+
+4. Move summary and methodology to a job when generate approaches 120 seconds
+
+Situation
+Summary and methodology read the paper's chunks and call Gemini. They do not run hybrid search. On the same session:
+
+    methodology, vote up, wall 34.0 s, 29575 in / 7101 out, cost $0.108271.
+        generate 33.0 s, route 0.9 s.
+    summary, no vote, wall 63.9 s, 29691 in / 8976 out, cost $0.125321.
+        generate 62.9 s, route 0.9 s.
+    summary, same question, vote up, wall 50.9 s, 29709 in / 11012 out, cost $0.143671.
+        generate 49.7 s, route 1.0 s.
+        The stored answer text stops mid-citation, at CHUNK_49.
+
+Those three calls cost $0.377263. The two retrieval calls cost $0.048599. The two refusals cost $0. The session total is $0.425862. Indexing this PDF cost $0.024429. The bill is the whole-paper route, not the parse and not the search.
+
+Task
+Keep a summary inside the 120 second request limit, and stop one summary from occupying the only Flask process for a minute.
+
+Action
+Leave these routes on the request path while generate stays near 60 seconds and wall time stays under 120 seconds. This PDF still finished. Turn 6's generate was 62.9 seconds, just past the 60 second Gemini ceiling in the scale target, and the request still returned. When a longer paper's wall_ms on route summary or methodology_summary passes 120 seconds, that route returns 504 or moves onto the job queue. Do not raise the HTTP timeout so the summary can keep the connection. The scale target already says this in section 6.
+
+Result
+Both summaries that completed were usable, and the second was voted up. This route is the one that will miss the timeout first as papers get longer. Watch wall_ms, token counts, and cost_usd on those two route values. The columns are already on chat_turns.
+
+
+5. Do not buy Weaviate, Redis, or more chat replicas for this profile
+
+Situation
+Cache hits are a few milliseconds and $0. Refusals are one route call near 1.1 seconds and $0. Hybrid search is about 50 to 60 ms, against a 5 second ceiling. The slow steps are parse (3 to 59 seconds) and rerank (19 to 41 seconds).
+
+Task
+Choose the next piece of the scale target to pay for.
+
+Action
+Do not add Weaviate replication, Memorystore, or extra chat replicas to speed up this day. Weaviate is not the p95. The content-hash cache is already doing the shared-corpus job the scale target also relies on. Replication and a Cloud SQL read replica are step 4, after chat no longer parses, and only if hybrid-search p95 or a node loss shows up. Neither showed up here.
+
+Result
+The next build, when the overlap in sections 2 and 3 is real, is a 202 from upload and a chat process that is not running Docling. The VM stays the cheaper system until that overlap, or a summary over 120 seconds, is the thing users are waiting on.

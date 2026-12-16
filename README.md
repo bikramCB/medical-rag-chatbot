@@ -4,7 +4,7 @@ Chat over a medical research PDF. The app parses the paper, stores section-aware
 
 This is a reading aid for published papers. It is not a medical device and it does not give clinical advice.
 
-The step-by-step pipeline (parser, embeddings, guardrails, retrieval, and every Python file) is in [docs/pipeline_workflow.txt](docs/pipeline_workflow.txt). Chunk boundaries are in [docs/chunking_strategy.txt](docs/chunking_strategy.txt). The GCP scale target, and the constraints and tradeoffs of that target, are in [docs/Large_scale_pipeline.txt](docs/Large_scale_pipeline.txt). That file describes a system this repository does not run yet.
+The step-by-step pipeline (parser, embeddings, guardrails, retrieval, and every Python file) is in [docs/pipeline_workflow.txt](docs/pipeline_workflow.txt). Chunk boundaries are in [docs/chunking_strategy.txt](docs/chunking_strategy.txt). The GCP scale target, and the constraints and tradeoffs of that target, are in [docs/Large_scale_pipeline.txt](docs/Large_scale_pipeline.txt). That file describes a system this repository does not run yet. When to stay on the VM and when to build that target is in [docs/when_to_use_the_pipeline.txt](docs/when_to_use_the_pipeline.txt), from a measured day in section 5.6 of the pipeline notes.
 
 ## What it does
 
@@ -64,7 +64,7 @@ Upload a PDF in the sidebar. The sidebar user id is a label stored in the page a
 chatwithpdf/src/     Flask API, Streamlit page, parsing, retrieval, prompts
 eval/                Trace printers and the offline Ragas run
 tests/               Unit tests that do not need Weaviate
-docs/                Pipeline, chunking rules, and the GCP scale target
+docs/                Pipeline, chunking rules, when to scale, and the GCP scale target
 ci-cd/               Dockerfile and the container start script
 papers/              Sample PDFs
 ```
@@ -160,6 +160,35 @@ docker exec rag-postgres psql -U rag -d rag_obs -c "select updated_at, user_id, 
 ```
 
 A second open of the same bytes sets `cache_hit` true. `embed_cost_usd` stays 0 because the vectors are reused.
+
+One day of that query, 16 December 2026, is written out in section 5.6 of [docs/pipeline_workflow.txt](docs/pipeline_workflow.txt). First opens, in milliseconds:
+
+| PDF | parse | chunk | embed | Weaviate write | cost (USD) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| e012009.full.pdf | 19775 | 1328 | 793 | 1090 | 0.005943 |
+| BMJ supplement | 3081 | 1189 | 187 | 1045 | 0.001242 |
+| protocol_0_SAP_001.pdf | 45259 | 1558 | 956 | 1082 | 0.003031 |
+| Skin_Anti_ageing.pdf | 59178 | 6110 | 2674 | 1107 | 0.024429 |
+
+Nineteen later opens of the first three files were cache hits: load 5–15 ms, scorecard 0–6 ms, cost 0.
+
+The chat on `Skin_Anti_ageing.pdf` is session `683f7762a0d04c168870bbaf776e92c6`.
+
+```bash
+docker exec rag-app python /app/eval/show_traces.py --session 683f7762a0d04c168870bbaf776e92c6
+```
+
+| Question | Route | Wall | Cost (USD) | Where the time went |
+| --- | --- | ---: | ---: | --- |
+| who is the author of thi spdf? | specific_qa | 44.7 s | 0.035752 | rerank 41.0 s |
+| what are the insights of thi spdf? | insights | 29.2 s | 0.012847 | rerank 19.3 s |
+| what is skin anti ageing? | out_of_scope | 1.2 s | 0 | route only |
+| who is donald trump? | out_of_scope | 1.0 s | 0 | route only |
+| what is the methodology or experiment? | methodology_summary | 34.0 s | 0.108271 | generate 33.0 s |
+| what is the summary of thi spdf? (no vote) | summary | 63.9 s | 0.125321 | generate 62.9 s |
+| what is the summary of thi spdf? (vote up) | summary | 50.9 s | 0.143671 | generate 49.7 s |
+
+The session cost $0.425862. The three whole-paper answers are $0.377 of that. Indexing that PDF cost $0.024. Hybrid search was 52–60 ms. Both retrieval answers were voted up, with context relevance 1.0. [docs/when_to_use_the_pipeline.txt](docs/when_to_use_the_pipeline.txt) is the decision those times support: the VM is still the right place for one reader and for cache hits, and the scale target is the right build once a parse shares the CPU with that rerank, or a longer paper's summary passes 120 seconds.
 
 ### Weaviate collections
 

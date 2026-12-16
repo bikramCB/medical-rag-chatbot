@@ -431,6 +431,8 @@ The same rows in pdf_ingests. The first query is one line per step. span name is
 
     docker exec rag-postgres psql -U rag -d rag_obs -c "select updated_at, user_id, cache_hit, parser, round(wall_ms) as wall_ms, cost_usd, spans from pdf_ingests where content_hash = 'CONTENT_HASH' order by updated_at;"
 
+A run of that span query, and one chat session from the same day, is written up in section 5.6. docs/when_to_use_the_pipeline.txt uses those numbers to say when the single VM is still the right deployment and when docs/Large_scale_pipeline.txt becomes the one to build.
+
 5.5 Weaviate collections on the VM
 Weaviate listens on port 8080. A collection name is the SHA256 of the PDF, letters and digits only, with a Pdf prefix when the hash starts with a digit. That is the same hash as pdf_ingests.content_hash and as doc_id on a later chat. Set KEY in the shell to the Weaviate API key. Do not write the key into this file or into the README.
 
@@ -465,3 +467,47 @@ Delete one collection and every chunk in it. The next open of that file parses a
 
     COL="Pdf3db52f02f29acd3b6b7335ef2dffc8c813574e376b5867937a23101f15cd043d"
     curl -X DELETE -H "Authorization: Bearer $KEY" "http://localhost:8080/v1/schema/${COL}"
+
+
+5.6 Measured on the VM, 2026-12-16
+One user, bikimj03, on the rag-app VM. This is not a load test. chat_cost_usd, embed_cost_usd, and cost_usd are the ingest row, so they repeat on every span of that open. Docling has no token bill. The dollars are Gemini (figures, table summaries, scorecard) plus text-embedding-004.
+
+Reprint the ingest spans:
+
+    docker exec rag-postgres psql -U rag -d rag_obs -c "select regexp_replace(pdf_url, '.*/', '') as pdf, span->>'name' as step, round((span->>'latency_ms')::numeric) as ms, chat_cost_usd, embed_cost_usd, cost_usd from pdf_ingests, jsonb_array_elements(spans) span order by pdf_ingests.updated_at;"
+
+First open of each file. Times are milliseconds. Cost is USD, once per file.
+
+    pdf                                                                                  parse   chunk  embed  weaviate_write  scorecard   chat_cost  embed_cost  cost
+    e012009.full.pdf                                                                     19775    1328    793            1090          8    0.005184    0.000759  0.005943
+    supplement_0_bmjopen-2016-November-6-11--inline-supplementary-material-1.pdf          3081    1189    187            1045          2    0.001224    0.000018  0.001242
+    protocol_0_SAP_001.pdf                                                               45259    1558    956            1082          1    0.001797    0.001234  0.003031
+    Skin_Anti_ageing.pdf                                                                 59178    6110   2674            1107          1    0.021197    0.003232  0.024429
+
+Parse is the first-open wait. The Weaviate write stays near 1.1 seconds on all four. The scorecard span is a few milliseconds. The Gemini spend for figures and the scorecard is the chat_cost column, not that span's clock time.
+
+The same query then returned 19 later opens of the first three files (9 of e012009.full.pdf, 5 of the supplement, 5 of the protocol). Each is a cache hit: step load at 5 to 15 ms, step scorecard at 0 to 6 ms, and all three cost columns at 0. Skin_Anti_ageing.pdf had no second open in this result. That is 20 first-parse spans plus 38 cache-hit spans, 58 rows.
+
+Chat on Skin_Anti_ageing.pdf the same day. Session 683f7762a0d04c168870bbaf776e92c6. Reprint with:
+
+    docker exec rag-app python /app/eval/show_traces.py --session 683f7762a0d04c168870bbaf776e92c6
+
+Seven turns. precision@8 and recall@8 are empty because the live questions have no reference_pages. The judge ran on the two retrieval routes and recorded context_relevance 1.0. It did not run on the refusals or the whole-paper routes.
+
+    #  route                 vote  wall_ms   in     out    cost_usd  what the clock was
+    1  specific_qa           up     44696  19005    805    0.035752  rerank 40998, generate 1348, route 1126, embed 967, hybrid_search 52, guardrail 0.2
+    2  insights              up     29162   5031    589    0.012847  rerank 19319, generate 2077, expand 1848, rewrite 1022, embed 930, route 876, hybrid_search 60, guardrail 1
+    3  out_of_scope          up      1161      0      0    0         route 1156. Question: what is skin anti ageing?
+    4  out_of_scope          up      1050      0      0    0         route 1044. Question: who is donald trump?
+    5  methodology_summary   up     33962  29575   7101    0.108271  generate 33018, route 925, guardrail 9. No hybrid search.
+    6  summary               none   63893  29691   8976    0.125321  generate 62882, route 949, guardrail 49. No hybrid search.
+    7  summary               up     50899  29709  11012    0.143671  generate 49690, route 999, guardrail 195. No hybrid search.
+
+Turn 1 asked "who is the author of thi spdf?" Top rerank score 0.88. The answer named Helen Knaggs and Edwin D. Lephart, page 1.
+Turn 2 asked "what are the insights of thi spdf?" The rewrite was "What are the insights of the publication authored by Helen Knaggs and Edwin D. Lephart?" Top rerank score 12.51. Two chunks were kept, pages 1 and 9.
+Turns 3 and 4 were refused before search. The stored answer says the question is outside the loaded paper, and the chunk list is empty.
+Turns 5, 6, and 7 sent the paper through generate. The trace lists chunks from page 1 through page 14 with rerank empty, which is what a whole-paper route records. Turn 7's stored answer text stops in the middle of a citation, at the characters CHUNK_49.
+
+Session tokens are 113011 in and 28483 out. Session chat cost is $0.425862. The three whole-paper turns are $0.377263 of that. The two retrieval turns are $0.048599. The two refusals are $0. Indexing Skin_Anti_ageing.pdf cost $0.024429, so the chat on this paper cost more than the parse.
+
+Step times sit against the ceilings in docs/Large_scale_pipeline.txt section 6, which are design limits, not this measurement. Hybrid search at 52 and 60 ms is inside the 5 second Weaviate ceiling. Query embed near 1 second is inside the 5 second embed ceiling. Generate at 33 to 63 seconds is inside the 60 second Gemini ceiling on turns 2, 5, and 7, and turn 6's generate is 62.9 seconds. Rerank at 19.3 and 41.0 seconds is past the 15 second rerank ceiling. The whole request stayed under 120 seconds on every turn. The longest was the first summary, at 63.9 seconds.
